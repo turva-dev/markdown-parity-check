@@ -2,6 +2,14 @@
 
 Each section is the change list of one release. The release workflow uses the section of the released version as the GitHub release notes and stops the release when that section is missing.
 
+## 0.2.44 (2026-11-29)
+
+The repository moved from the erekola account to the turva-dev organization on 2026-11-25, and this release carries the new address. The code is unchanged. Every report and exit code stays as in 0.2.43.
+
+- `package.json` names `github.com/turva-dev/markdown-parity-check` in `homepage`, `repository` and `bugs`. The README clone command and its links to `docs/starlight.md` and to turva-worker name the new addresses too.
+- The release check in the README and in SECURITY.md says which repository a provenance attestation names: `github.com/erekola/markdown-parity-check` for versions up to and including 0.2.43, and `github.com/turva-dev/markdown-parity-check` for every later release.
+- The README masking paragraph is corrected in two places to match what 0.2.43 already does. A scheme-less user name and password followed by a query that holds a value, such as `Name:pw@host.example?q=1`, is shown in lower case as `name:***@host.example?q=***`. A tab right after the colon is masked in a link target, a message and an option value, and in a scheme-less form only when a path, a query that holds a value or a fragment that holds an equals sign follows the host name. A label followed by a tab and an e-mail address with a path, such as `Email:` and a tab before `bob@example.com/x`, is masked too, and its e-mail link is shown as `Link "***" (***)` in a finding.
+
 ## 0.2.43 (2026-11-23)
 
 Masking repairs after a second independent run against 0.2.42, and a role attribute that is read as a list. Only what a report shows changes, with two exceptions that the list names. What is compared and every finding stay the same for the masking. Each exception is labelled.

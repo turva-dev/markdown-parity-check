@@ -1,6 +1,6 @@
 {
   "name": "markdown-parity-check",
-  "version": "0.2.43",
+  "version": "0.2.44",
   "description": "Compares the main content of a web page's HTML and Markdown representations and reports concrete differences.",
   "keywords": [
     "markdown",
@@ -12,13 +12,13 @@
   ],
   "license": "MIT",
   "author": "Erik Rekola",
-  "homepage": "https://github.com/erekola/markdown-parity-check#readme",
+  "homepage": "https://github.com/turva-dev/markdown-parity-check#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/erekola/markdown-parity-check.git"
+    "url": "git+https://github.com/turva-dev/markdown-parity-check.git"
   },
   "bugs": {
-    "url": "https://github.com/erekola/markdown-parity-check/issues"
+    "url": "https://github.com/turva-dev/markdown-parity-check/issues"
   },
   "type": "module",
   "main": "./dist/src/core.js",
