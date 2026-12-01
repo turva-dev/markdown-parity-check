@@ -161,8 +161,10 @@ describe('absolute masking oracle (seeded)', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mpc-oracle-'));
     const htmlFile = path.join(dir, 'a.html');
     const mdFile = path.join(dir, 'a.md');
-    fs.writeFileSync(htmlFile, '<main><p>x</p></main>');
-    fs.writeFileSync(mdFile, 'x\n');
+    // The files carry links that a base resolves, so a report that repeats a resolved target is part of the check: a
+    // base that hides user information once put its password into the "before" field of such a finding (0.2.45).
+    fs.writeFileSync(htmlFile, '<main><p>x <a href="https:subpage">L</a> <a href="sub/page">M</a></p></main>');
+    fs.writeFileSync(mdFile, 'x [L](https://host.example/dir/subpage) [M](https://host.example/dir/sub/page)\n');
     const found: string[] = [];
     const counts: Record<string, number> = {};
     let checked = 0;
@@ -241,5 +243,36 @@ describe('absolute masking oracle (seeded)', () => {
     }
     console.log(`oracle seed ${SEED}: ${CASES} forms, ${checked} outputs checked, ${documented} documented shown, ${leakTotal} leaks ${JSON.stringify(counts)}`);
     assert.equal(leakTotal, 0, found.join('\n'));
+  });
+
+  // The generator reaches the shapes below too rarely to stand behind the link case, so they are fixed here. A link
+  // that a base which hides user information resolves must not put the password into the report, whatever way the
+  // link is written (K1 of 0.2.45: https:subpage resolved against such a base was shown with the password).
+  it('a link resolved against a base with hidden user information never shows the password', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mpc-oracle-base-'));
+    const htmlFile = path.join(dir, 'a.html');
+    const mdFile = path.join(dir, 'a.md');
+    const secret = 'CNRYPfixedbase7';
+    const bases = [
+      `https://CORP${BS}erik:${secret}@host.example/dir/`,
+      `HTTPS://CORP${BS}erik:${secret}@host.example/dir/`,
+      `https:${BS}${BS}CORP${BS}erik:${secret}@host.example/dir/`,
+      `https://CORP${BS}erik:${secret}@host.example/`,
+    ];
+    const links = ['https:subpage', 'subpage', 'https:/rooted', '/rooted', '?q=1', '#frag', 'http:other', '../up'];
+    try {
+      for (const base of bases) {
+        for (const link of links) {
+          fs.writeFileSync(htmlFile, `<main><p>Intro</p><p><a href="${escHtml(link)}">go</a></p></main>`);
+          fs.writeFileSync(mdFile, 'Intro\n\n[go](https://host.example/dir/elsewhere)\n');
+          for (const format of ['text', 'json']) {
+            const out = await cli(['--html-file', htmlFile, '--markdown-file', mdFile, '--base-url', base, '--format', format]);
+            assert.equal(leaks(out, secret), false, `${JSON.stringify(base)} ${JSON.stringify(link)} ${format}`);
+          }
+        }
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

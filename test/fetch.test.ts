@@ -68,7 +68,7 @@ describe('fetchUrl against a loopback harness', () => {
     const html = await fetchUrl(h.url('/ok'), h.options('text/html'));
     assert.match(html.contentType ?? '', /text\/html/);
   });
-  it('binds the validated address to the socket: parity.test has no real DNS and still reaches the harness', async () => {
+  it('binds the validated address to the socket: parity.example has no real DNS and still reaches the harness', async () => {
     const r = await fetchUrl(h.url('/ok'), h.options('text/html'));
     assert.equal(r.status, 200);
   });
@@ -87,7 +87,7 @@ describe('fetchUrl against a loopback harness', () => {
     await expectFetchError(fetchUrl(h.url('/trickle'), h.options('text/markdown', { timeoutMs: 100 })), 'timeout', /whole fetch/);
     assert.ok(Date.now() - t0 < 350, `trickle took ${Date.now() - t0} ms`);
     t0 = Date.now();
-    await expectFetchError(fetchUrl('http://slow-dns.test/', h.options('text/html', { timeoutMs: 50 })), 'timeout');
+    await expectFetchError(fetchUrl('http://slow-dns.example/', h.options('text/html', { timeoutMs: 50 })), 'timeout');
     assert.ok(Date.now() - t0 < 350, `slow DNS took ${Date.now() - t0} ms`);
     // A fast fetch under the same option still succeeds and leaves no timer running.
     const ok = await fetchUrl(h.url('/ok'), h.options('text/markdown', { timeoutMs: 2000 }));
@@ -151,10 +151,10 @@ describe('fetchUrl against a loopback harness', () => {
     await expectFetchError(fetchUrl('http://0x7f.0.0.1/', h.options('text/html')), 'blocked');
     await expectFetchError(fetchUrl('http://localhost/', h.options('text/html')), 'blocked');
     await expectFetchError(fetchUrl('http://169.254.169.254/latest/meta-data/', h.options('text/html')), 'blocked');
-    await expectFetchError(fetchUrl('http://private-name.test/', h.options('text/html')), 'blocked', /resolves to 192\.168\.1\.10/);
-    await expectFetchError(fetchUrl('http://mixed-name.test/', h.options('text/html')), 'blocked', /127\.0\.0\.1/);
-    await expectFetchError(fetchUrl('http://v6-loopback.test/', h.options('text/html')), 'blocked');
-    await expectFetchError(fetchUrl('http://v6-mapped.test/', h.options('text/html')), 'blocked');
+    await expectFetchError(fetchUrl('http://private-name.example/', h.options('text/html')), 'blocked', /resolves to 192\.168\.1\.10/);
+    await expectFetchError(fetchUrl('http://mixed-name.example/', h.options('text/html')), 'blocked', /127\.0\.0\.1/);
+    await expectFetchError(fetchUrl('http://v6-loopback.example/', h.options('text/html')), 'blocked');
+    await expectFetchError(fetchUrl('http://v6-mapped.example/', h.options('text/html')), 'blocked');
     await expectFetchError(fetchUrl(h.url('/to-private'), h.options('text/html')), 'blocked', /10\.0\.0\.1/);
     await expectFetchError(fetchUrl(h.url('/to-loopback-name'), h.options('text/html')), 'blocked', /localhost/);
     await expectFetchError(fetchUrl(h.url('/to-file'), h.options('text/html')), 'protocol');
@@ -166,7 +166,7 @@ describe('fetchUrl against a loopback harness', () => {
     await expectFetchError(fetchUrl(h.url('/ok'), opts), 'blocked', /resolves to 127\.0\.0\.1/);
   });
   it('a public name that does not answer is a network error, not a crash', async () => {
-    const err = await expectFetchError(fetchUrl('http://unknown-name.test/', h.options('text/html')), 'network');
+    const err = await expectFetchError(fetchUrl('http://unknown-name.example/', h.options('text/html')), 'network');
     assert.match(err.message, /DNS lookup failed/);
   });
   it('masks query values even in unparseable URLs and redirect targets', async () => {

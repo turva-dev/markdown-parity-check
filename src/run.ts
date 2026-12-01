@@ -6,7 +6,7 @@ import { compare, type Coverage } from './compare.js';
 import { extractHtml, HtmlExtractError, MAX_NESTING_DEPTH } from './html.js';
 import { extractMarkdown, MarkdownExtractError } from './markdown.js';
 import type { Extraction, Finding } from './model.js';
-import { LinkTargetError, maskUrl } from './normalize.js';
+import { LinkTargetError } from './normalize.js';
 import { TOOL_VERSION } from './version.js';
 
 export interface SourceMeta {
@@ -242,5 +242,3 @@ export function errorReport(options: RunOptions, html: SourceMeta | null, markdo
   if (value !== undefined) r.summary.errorValue = value;
   return r;
 }
-
-export { maskUrl };

@@ -106,8 +106,10 @@ export function stripControlChars(text: string): string {
 // A numeric token: optional sign (ASCII hyphen, Unicode minus or plus) that is not preceded by a letter
 // or digit (so the "-09" in 2026-09-10 is a separator, not a sign), digits of any script (\p{Nd}, so Arabic-Indic
 // and fullwidth digits carry a sign too, MP-12) with inner separators (decimal, thousands, date, time, version),
-// optional percent or currency sign on either side.
-const NUMBER_RE = /(?<![\p{L}\p{N}])(?:[€$£]\s?)?[-\u2212+]?\p{Nd}+(?:[.,:\/\-\u2010-\u2015\u2212]\p{Nd}+)*\s?(?:%|€|\$|£)?/gu;
+// optional percent or currency sign on either side. A sign directly in front of a currency symbol (-€120, -$50,
+// U+2212 then $50) is the sign of the amount and part of the token, as it is when the symbol stands behind the number
+// (0.2.45, R4.1 of the 2026-12-01 review: up to 0.2.44 the token began at the symbol and the sign was dropped).
+const NUMBER_RE = /(?<![\p{L}\p{N}])(?:[-\u2212+]?[€$£]\s?)?[-\u2212+]?\p{Nd}+(?:[.,:\/\-\u2010-\u2015\u2212]\p{Nd}+)*\s?(?:%|€|\$|£)?/gu;
 
 /** Extracts numeric tokens (prices, percentages, dates, versions, signed values) in source order. */
 export function extractNumbers(text: string): string[] {
@@ -1281,13 +1283,29 @@ export function markBaseMaskedLinks(blocks: ReadonlyArray<{ links: Array<{ rawHr
     for (const link of block.links) {
       let absolute = false;
       try {
-        absolute = resolveHref(link.rawHref, null) !== null;
+        absolute = isAbsoluteWhateverTheBase(link.rawHref);
       } catch {
         absolute = false;
       }
       if (!absolute) link.baseMasked = true;
     }
   }
+}
+
+// Bases of every special scheme, to see whether a target depends on its base at all.
+const PROBE_BASES = ['http://base.invalid/dir/', 'https://base.invalid/dir/', 'ws://base.invalid/dir/', 'wss://base.invalid/dir/', 'ftp://base.invalid/dir/', 'file:///dir/'];
+
+/**
+ * Whether a target resolves to the same address against every base. "https:subpage" parses on its own as
+ * https://subpage/, but against an https base it is a relative reference (the URL standard keeps the base when the
+ * scheme is the base's special scheme and no slashes follow), so a base that hides user information put its password
+ * into the resolved address and the report showed it (K1 of 0.2.45, R2.1 of the 2026-12-01 review). Up to 0.2.44 a
+ * target that parsed alone counted as absolute.
+ */
+function isAbsoluteWhateverTheBase(rawHref: string): boolean {
+  const alone = resolveHref(rawHref, null);
+  if (alone === null) return false;
+  return PROBE_BASES.every((b) => resolveHref(rawHref, b) === alone);
 }
 
 /**

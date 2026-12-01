@@ -168,10 +168,24 @@ describe('a CRLF pair is one line break in the front matter fence', () => {
   const CR = String.fromCharCode(13);
   const LF = String.fromCharCode(10);
   const strip = (s: string) => extractMarkdown(s, { frontMatter: 'strip' }).issues.some((i) => i.code === 'MARKDOWN_FRONT_MATTER_STRIPPED');
+  const blocks = (s: string) => extractMarkdown(s, { frontMatter: 'strip' }).blocks.map((b) => b.text);
   it('an empty fence and a "..." fence behave the same with CRLF as with LF', () => {
+    // What each form does is asserted, not only that the two line endings agree (R16.1 of the 2026-12-01 review: the
+    // comparison against the LF result passed whatever the LF result was). A pair of "---" lines is no front matter,
+    // so nothing is stripped and nothing is left of it; "---" then "..." is an empty front matter and is stripped.
+    const expected: Record<string, boolean> = { '---@---@': false, '---@...@': true };
     for (const form of ['---@---@', '---@...@']) {
       const lf = strip(form.split('@').join(LF));
+      assert.equal(lf, expected[form], form);
       assert.equal(strip(form.split('@').join(CR + LF)), lf, form);
+      assert.deepEqual(blocks(form.split('@').join(LF)), [], form);
+      assert.deepEqual(blocks(form.split('@').join(CR + LF)), [], form);
+    }
+  });
+  it('a body after the fence is all that is left, with either line ending', () => {
+    for (const nl of [LF, CR + LF]) {
+      assert.deepEqual(blocks(['---', '...', '', 'Body', ''].join(nl)), ['Body']);
+      assert.deepEqual(blocks(['---', 'a: 1', '...', '', 'Body', ''].join(nl)), ['Body']);
     }
   });
   it('CR-only front matter still strips (control)', () => {

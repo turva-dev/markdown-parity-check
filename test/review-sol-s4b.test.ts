@@ -427,8 +427,8 @@ describe('MP-20: a public IPv6 literal URL goes to the address policy and not to
   });
   it('MP-20 a host name still goes through the resolver and the policy (control)', async () => {
     const s = spy();
-    await kindOf('http://public-name.test/', s);
-    assert.deepEqual(s.asked, ['public-name.test']);
+    await kindOf('http://public-name.example/', s);
+    assert.deepEqual(s.asked, ['public-name.example']);
     assert.equal(s.connected.length, 1);
   });
 });

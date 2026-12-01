@@ -266,7 +266,7 @@ describe('URL mode through main() with a loopback harness', () => {
     const r = await runMain(['--url', h.url('/to-private')]);
     assert.equal(r.code, 2);
     assert.match(r.err, /10\.0\.0\.1/);
-    // Without the injected resolver the name parity.test has no DNS and the real path never reaches the server.
+    // Without the injected resolver the name parity.example has no DNS and the real path never reaches the server.
     const p = await runMain(['--url', h.url('/ok')], false);
     assert.equal(p.code, 2);
     assert.match(p.err, /Fetch failed \((blocked|network)\)/);

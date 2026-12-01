@@ -63,13 +63,31 @@ export class CliError extends Error {}
  */
 function rawWantsJson(argv: string[]): boolean {
   let wants = false;
+  for (const { flag, value } of rawFlags(argv)) {
+    if (flag === '--format') wants = value === 'json';
+    else if (flag.startsWith('--format=')) wants = flag.slice('--format='.length) === 'json';
+  }
+  return wants;
+}
+
+// The options that take a value. A token that follows one of them without an equals sign is its value, whatever it
+// looks like, so the raw scans below must not read it as a flag: in "--format json --selector --format" the last
+// --format is the value of --selector, and the run still asked for JSON (0.2.45, R22.2 of the 2026-12-01 review).
+const RAW_VALUE_OPTIONS = new Set(['--html-profile', '--url', '--markdown-url', '--html-file', '--markdown-file', '--base-url', '--selector', '--front-matter', '--format', '--output', '--timeout-ms', '--max-bytes']);
+
+/** The tokens of a raw argv that stand as flags, in order and up to a bare "--"; the value of a value option is
+ * returned with it and not as a flag of its own. */
+function rawFlags(argv: string[]): Array<{ flag: string; value: string | undefined }> {
+  const out: Array<{ flag: string; value: string | undefined }> = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === undefined || a === '--') break;
-    if (a === '--format') wants = argv[i + 1] === 'json';
-    else if (a.startsWith('--format=')) wants = a.slice('--format='.length) === 'json';
+    if (RAW_VALUE_OPTIONS.has(a)) {
+      out.push({ flag: a, value: argv[i + 1] });
+      i++;
+    } else out.push({ flag: a, value: undefined });
   }
-  return wants;
+  return out;
 }
 
 /**
@@ -82,8 +100,7 @@ function rawWantsJson(argv: string[]): boolean {
 function rawInvocation(argv: string[]): { mode: 'url' | 'offline'; strict: boolean } {
   let mode: 'url' | 'offline' = 'offline';
   let strict = false;
-  for (const a of argv) {
-    if (a === '--') break;
+  for (const { flag: a } of rawFlags(argv)) {
     if (a === '--url' || a.startsWith('--url=')) mode = 'url';
     else if (a === '--strict') strict = true;
   }

@@ -187,10 +187,17 @@ export function isPublicAddress(ip: string): boolean {
  * that way here. The package's own fetch passes `url.hostname` and then checks every resolved address with
  * assertPublicResolved, and a caller that fetches on its own does the same.
  */
+// The last label of a name that is never fetched: the loopback and local-network names, the reserved and special-use
+// names and the onion names. It is the list of the hosted validator and of the validator package (isValidPublicHost),
+// 0.2.45: up to 0.2.44 this package blocked localhost, .local, .internal and .home.arpa only. A bare label counts too,
+// and so does home.arpa through arpa.
+const LOCAL_NAME_LABELS: ReadonlySet<string> = new Set(['localhost', 'localdomain', 'local', 'internal', 'home', 'lan', 'corp', 'test', 'invalid', 'arpa', 'onion']);
+
 export function assertPublicHost(hostname: string): void {
-  let h = hostname.toLowerCase().replace(/\.$/, '');
+  // Every trailing dot goes, so localhost.. and foo.localhost.. are read as localhost and foo.localhost (0.2.45, R5.3).
+  let h = hostname.toLowerCase().replace(/\.+$/, '');
   if (h.startsWith('[') && h.endsWith(']')) h = h.slice(1, -1);
-  if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal') || h.endsWith('.home.arpa') || h === '') {
+  if (h === '' || LOCAL_NAME_LABELS.has(h.slice(h.lastIndexOf('.') + 1))) {
     throw new BlockedAddressError(`Host "${hostname}" is a local name and is not fetched.`);
   }
   if (ipVersion(h) !== 0 && !isPublicAddress(h)) {

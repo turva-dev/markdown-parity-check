@@ -78,7 +78,8 @@ interface InlineRun {
 interface InlineTag {
   name: string;
   closing: boolean;
-  /** The tag ends in "/>" as written. */
+  /** The HTML tokenizer closed the tag itself: a foreign element (svg, math) written with "/>". A "/" at the end of an
+   * unquoted attribute value, as in data-url=https://example.com/>, belongs to the value and closes nothing. */
   selfClosing?: boolean;
   attribs: Record<string, string>;
 }
@@ -94,19 +95,24 @@ function parseInlineTag(value: string): InlineTag | null {
   }
   const tag = singleOpenTag(v);
   if (!tag) return null;
-  return { name: tag.name.toLowerCase(), closing: false, selfClosing: /\/\s*>$/.test(v), attribs: tag.attribs };
+  return { name: tag.name.toLowerCase(), closing: false, selfClosing: tag.selfClosing, attribs: tag.attribs };
 }
 
 /** The one opening tag a string consists of, found by the HTML tokenizer so that a quoted attribute value may hold a
  * ">" (title="A > B"); null when the string is anything else: text after the tag, a comment, a tag still open at the
  * end. The first version looked for the closing ">" with a pattern and cut the tag at a quoted one (MP-02). */
-function singleOpenTag(v: string): { name: string; attribs: Record<string, string> } | null {
+function singleOpenTag(v: string): { name: string; attribs: Record<string, string>; selfClosing: boolean } | null {
   if (!/^<[A-Za-z]/.test(v)) return null;
-  const seen: { tag: { name: string; attribs: Record<string, string>; end: number } | null; extra: boolean } = { tag: null, extra: false };
+  const seen: { tag: { name: string; attribs: Record<string, string>; end: number } | null; extra: boolean; closed: boolean } = { tag: null, extra: false, closed: false };
   const parser: Parser = new Parser({
     onopentag(name, attribs) {
       if (seen.tag) seen.extra = true;
       else seen.tag = { name, attribs, end: parser.endIndex };
+    },
+    // The tokenizer closes a foreign element written with "/>" at once, before the end of the input; a void element is
+    // closed there too, and the caller reads the flag for foreign elements only.
+    onclosetag(name) {
+      if (seen.tag && seen.tag.name === name) seen.closed = true;
     },
     ontext() { seen.extra = true; },
     oncomment() { seen.extra = true; },
@@ -114,7 +120,7 @@ function singleOpenTag(v: string): { name: string; attribs: Record<string, strin
   }, { decodeEntities: true });
   parser.write(v);
   if (!seen.tag || seen.extra || seen.tag.end !== v.length - 1) return null;
-  return { name: seen.tag.name, attribs: seen.tag.attribs };
+  return { name: seen.tag.name, attribs: seen.tag.attribs, selfClosing: seen.closed };
 }
 
 /**
@@ -141,7 +147,7 @@ function inlineChildren(ctx: Ctx, children: PhrasingContent[], run: InlineRun, l
     // A left-out foreign element written as self-closing (<svg/>) is closed and empty, as the HTML parser reads it:
     // there is nothing to skip through and nothing to report. Any other tag with a trailing slash is not closed in
     // HTML (<button/> stays open), so it takes the normal path below. Void elements already end at their own tag.
-    if (!tag.closing && tag.selfClosing && FOREIGN_TAGS.has(tag.name) && opensExcludedSubtree(tag.name, tag.attribs)) continue;
+    if (closesItself(tag)) continue;
     const hiddenTag = tag.attribs['hidden'] !== undefined || tag.attribs['aria-hidden'] === 'true';
     if (!tag.closing && (hiddenTag || opensExcludedSubtree(tag.name, tag.attribs))) {
       // A trailing "/>" on a non-void element is not a self-close in HTML: <span hidden/>text</span> does not
@@ -207,6 +213,12 @@ function inlineChildren(ctx: Ctx, children: PhrasingContent[], run: InlineRun, l
 const FOREIGN_TAGS = new Set(['svg', 'math']);
 const VOID_TAGS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'source', 'track', 'wbr']);
 
+/** A left-out foreign element written as self-closing: closed and empty, so it neither hides what follows nor takes
+ * the closing tag of an element that is open around it (<svg><svg/>hidden</svg> is one svg that holds the text). */
+function closesItself(t: InlineTag): boolean {
+  return !t.closing && t.selfClosing === true && FOREIGN_TAGS.has(t.name) && opensExcludedSubtree(t.name, t.attribs);
+}
+
 /**
  * For every opening tag among the inline nodes of a paragraph, the index of its matching closing tag, counting
  * nested tags of the same name; an opening tag without one is absent. One pass with a stack per tag name, computed
@@ -220,6 +232,7 @@ function closingTags(children: PhrasingContent[]): Map<number, number> {
     if (c.type !== 'html') return;
     const t = parseInlineTag(c.value);
     if (!t) return;
+    if (closesItself(t)) return; // it is closed and empty: no closing tag is waiting for it
     const stack = open.get(t.name) ?? [];
     if (!t.closing) {
       stack.push(j);
@@ -577,7 +590,10 @@ function visibleText(fragment: string): string {
 }
 
 const YAML_LINE = /^(?:[A-Za-z0-9_.-]+\s*:(?:\s|$)|\s+\S|-\s|#)/;
-const FENCE_RE = /^(?:\ufeff)?---[ \t]*(?:\r\n|\r(?!\n)|\n)([\s\S]*?)(?:\r\n|\r(?!\n)|\n)(?:---|\.\.\.)[ \t]*(?:\r\n|\r(?!\n)|\n|$)/;
+// The fence is "---", a body and a closing "---" or "...". An opening "---" followed at once by "..." is an empty front
+// matter closed by the YAML document end marker (0.2.45, R14.3 of the 2026-12-01 review: the "..." stayed a paragraph);
+// a pair of "---" lines with nothing between them is still no front matter.
+const FENCE_RE = /^(?:\ufeff)?---[ \t]*(?:\r\n|\r(?!\n)|\n)(?:\.\.\.[ \t]*(?=\r\n|\r|\n|$)|([\s\S]*?)(?:\r\n|\r(?!\n)|\n)(?:---|\.\.\.))[ \t]*(?:\r\n|\r(?!\n)|\n|$)/;
 
 interface FrontMatterScan {
   /** Text handed to the parser. */
@@ -619,10 +635,103 @@ function collectDefinitions(tree: Root): Map<string, { url: string; title: strin
   return defs;
 }
 
+// micromark ends an unquoted attribute value at a slash, so <svg data-url=https://example.com/> and <a href=/docs/page>
+// are no HTML tags for it and the tag is read as text, while the CommonMark specification and every HTML parser let such
+// a value hold slashes (0.2.45, R14.2 of the 2026-12-01 review). The slashes inside the unquoted values of complete
+// opening tags are swapped for a private-use character, which is one UTF-16 unit like the slash so no offset moves, and
+// swapped back in every string of the tree. Text that holds the character already is left as it is.
+const SLASH_SHIELD = String.fromCharCode(0xe000);
+/** The most a candidate tag is scanned, so a hostile run of "<a" and quotes costs a bounded amount per "<". */
+const MAX_TAG_SCAN = 4096;
+const isTagSpace = (c: number) => c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d;
+const isTagNameChar = (c: number) => (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || (c >= 0x30 && c <= 0x39) || c === 0x2d;
+const isAttrStart = (c: number) => (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || c === 0x5f || c === 0x3a;
+const isAttrChar = (c: number) => isAttrStart(c) || (c >= 0x30 && c <= 0x39) || c === 0x2e || c === 0x2d;
+
+/** The positions of the slashes inside unquoted attribute values of the complete opening tag that starts at i, and the
+ * position after its ">"; null when the text at i is not a complete opening tag within the scan limit. */
+function scanOpenTag(s: string, i: number): { end: number; slashes: number[] } | null {
+  const limit = Math.min(s.length, i + MAX_TAG_SCAN);
+  const slashes: number[] = [];
+  let j = i + 1;
+  while (j < limit && isTagNameChar(s.charCodeAt(j))) j++;
+  for (;;) {
+    let k = j;
+    while (k < limit && isTagSpace(s.charCodeAt(k))) k++;
+    if (k === j || k >= limit || !isAttrStart(s.charCodeAt(k))) {
+      j = k;
+      break;
+    }
+    j = k + 1;
+    while (j < limit && isAttrChar(s.charCodeAt(j))) j++;
+    let p = j;
+    while (p < limit && isTagSpace(s.charCodeAt(p))) p++;
+    if (p >= limit || s.charCodeAt(p) !== 0x3d) continue; // no value; the spaces are read again as the gap before the next name
+    p++;
+    while (p < limit && isTagSpace(s.charCodeAt(p))) p++;
+    if (p >= limit) return null;
+    const q = s.charCodeAt(p);
+    if (q === 0x22 || q === 0x27) {
+      let close = p + 1;
+      while (close < limit && s.charCodeAt(close) !== q) close++;
+      if (close >= limit) return null;
+      j = close + 1;
+      continue;
+    }
+    const v0 = p;
+    while (p < limit) {
+      const c = s.charCodeAt(p);
+      if (isTagSpace(c) || c === 0x22 || c === 0x27 || c === 0x3d || c === 0x3c || c === 0x3e || c === 0x60) break;
+      if (c === 0x2f) slashes.push(p);
+      p++;
+    }
+    if (p === v0) return null;
+    j = p;
+  }
+  if (j < limit && s.charCodeAt(j) === 0x2f) j++;
+  if (j < limit && s.charCodeAt(j) === 0x3e) return { end: j + 1, slashes };
+  return null;
+}
+
+function shieldUnquotedSlashes(text: string): string {
+  if (!text.includes('<') || text.includes(SLASH_SHIELD)) return text;
+  let out: string | null = null;
+  let copied = 0;
+  for (let i = text.indexOf('<'); i >= 0; i = text.indexOf('<', i + 1)) {
+    const c = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+    if (!((c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a))) continue;
+    const tag = scanOpenTag(text, i);
+    if (tag === null || tag.slashes.length === 0) continue;
+    out ??= '';
+    for (const at of tag.slashes) {
+      out += text.slice(copied, at) + SLASH_SHIELD;
+      copied = at + 1;
+    }
+    i = tag.end - 1;
+  }
+  return out === null ? text : out + text.slice(copied);
+}
+
+/** Puts the slashes back in every string of the tree, with an explicit stack. */
+function unshieldTree(tree: Root): void {
+  const stack: unknown[] = [tree];
+  while (stack.length > 0) {
+    const node = stack.pop() as Record<string, unknown>;
+    for (const key of Object.keys(node)) {
+      const v = node[key];
+      if (typeof v === 'string') {
+        if (v.includes(SLASH_SHIELD)) node[key] = v.split(SLASH_SHIELD).join('/');
+      } else if (typeof v === 'object' && v !== null && key !== 'position') stack.push(v);
+    }
+  }
+}
+
 export function extractMarkdown(source: string, options: MarkdownExtractOptions = {}): Extraction {
   const mode = options.frontMatter ?? 'keep';
   const fm = scanFrontMatter(source, mode);
-  const tree: Root = fromMarkdown(fm.text, { extensions: [gfm()], mdastExtensions: [gfmFromMarkdown()] });
+  const shielded = shieldUnquotedSlashes(fm.text);
+  const tree: Root = fromMarkdown(shielded, { extensions: [gfm()], mdastExtensions: [gfmFromMarkdown()] });
+  if (shielded !== fm.text) unshieldTree(tree);
   const maxDepth = options.maxDepth ?? MAX_NESTING_DEPTH;
   const depth = treeDepth(tree);
   if (depth > maxDepth) throw new MarkdownExtractError(`Markdown nesting depth ${depth} exceeds the limit of ${maxDepth} levels; the comparison was not run.`);

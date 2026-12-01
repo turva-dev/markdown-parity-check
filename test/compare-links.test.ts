@@ -29,7 +29,6 @@ function oldSameTarget(a: Link, b: Link): boolean {
 }
 
 function oldPairLinks(hLinks: Link[], mLinks: Link[]) {
-  const n = (links: Link[], text: string) => links.filter((l) => l.text === text).length;
   const remaining = mLinks.map((l, i) => ({ l, i }));
   const pairs: Array<[number, number]> = [];
   let missing: number[] = [];

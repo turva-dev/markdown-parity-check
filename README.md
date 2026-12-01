@@ -78,10 +78,10 @@ A value that is outside these ranges, or that is not a plain run of digits, stop
 
 ### Example output
 
-This is the text report for the matching fixture pair in this repository, run with version 0.2.44 on 2026-11-29. The exact command is in the Development section below. The text report ends with a list of limitations, which is omitted here:
+This is the text report for the matching fixture pair in this repository, run with version 0.2.45 on 2026-12-01. The exact command is in the Development section below. The text report ends with a list of limitations, which is omitted here:
 
 ```text
-markdown-parity-check 0.2.44 (offline mode)
+markdown-parity-check 0.2.45 (offline mode)
 Result: PASS (0 error(s), 0 warning(s), 1 info)
 
 HTML:     test/fixtures/same/page.html (file, 1,017 bytes, base https://example.com/page)
@@ -116,7 +116,7 @@ Content that is hidden or sits inside a left-out element is left out on both sid
 
 Hidden means the `hidden` attribute, `aria-hidden="true"` and a `template` element, whose content a browser never renders. An element with `aria-hidden="true"` counts as hidden although a sighted reader still sees it, so text that only the HTML carries inside such an element is not reported as missing from the Markdown. The `starlight` profile compares the title of a Starlight aside although it carries `aria-hidden="true"`, as [docs/starlight.md](https://github.com/turva-dev/markdown-parity-check/blob/main/docs/starlight.md) describes. A style that hides an element, such as `display: none`, is not evaluated, because CSS is not read. In the Markdown, an HTML comment and an unused link reference definition, which is one that no link uses, are not content and give no finding, not even with `--strict`. A definition that a link uses is compared through that link.
 
-- Errors: missing and added blocks, a change in text or numbers, a changed table or link, and a list item that shows another number or a different checked or unchecked state.
+- Errors: missing and added blocks, a change in text or numbers, a changed table or link, and a list item that shows another number or a different checked or unchecked state. A plus or minus sign in front of a currency symbol is part of the number, so `-$50` against `$50` is a changed number.
 - Warnings: a relative link target that differs in text while no `--base-url` is known, so the two forms cannot be confirmed equal or different, which fails a `--strict` run, a raw HTML block in the Markdown whose text could not be parsed into blocks and so was not compared, a checkbox that is present on one side only, a difference in order and a difference in heading level, case, punctuation, list kind or nesting level. A difference in order is also reported for a block that moved and changed only in case, punctuation or typographic characters. A block that moved and also changed in its words or numbers gets the finding for that change and no order finding. A changed accent mark, vowel sign, symbol or emoji is a change in text and not in punctuation, so it is an error. A swapped symbol is an error also when a reader sees the same meaning. Examples are an ASCII arrow made of a hyphen and a greater-than sign against an arrow character, or a dropped trademark sign. An invisible variation selector alone is not. Each footnote in the Markdown is a warning, because footnotes are not compared. These are the main cases, and the `code` of each finding names the exact rule. A missing or extra copy of a repeated block is reported as a missing or added block, which is an error.
 - Information: a skipped comparison of a reversed list or of a table with spans, a raw HTML block that was parsed, and front matter that was stripped. None of them fails a check, not even with `--strict`.
 
@@ -188,7 +188,9 @@ Some limits are not in the table:
 - A URL that contains a user name or password is refused even when its host is public, and the same holds for a redirect target.
 - A host written as an IPv6 literal in brackets is checked against the same address policy as a resolved address and is not looked up in DNS.
 - Of the IPv6 addresses, only the block 2000::/3, which is the global unicast space the IANA has allocated, can be public. Inside it the blocks that the IANA special-purpose registry does not mark as globally reachable are refused too. An address anywhere else, such as `8000::1` or `0:1::1`, is refused, with one exception: the forms that carry an IPv4 address are decided by that IPv4 address, as before. These are the IPv4-mapped form `::ffff:a.b.c.d`, the IPv4-translated form `::ffff:0:a.b.c.d`, the deprecated IPv4-compatible form `::a.b.c.d` and NAT64 `64:ff9b::a.b.c.d`, which all lie outside 2000::/3, and 6to4 and Teredo, which lie inside it. So `::ffff:8.8.8.8` and `64:ff9b::8.8.8.8` are public and `::ffff:127.0.0.1` is not.
-- The tool sends `Accept-Encoding: gzip, deflate, br` and decodes responses with no Content-Encoding, `identity`, `gzip`, `x-gzip`, `deflate` or `br`. A response with any other Content-Encoding, `zstd` for example, is rejected, and the run ends with exit code 2.
+- A host name whose last label is `localhost`, `localdomain`, `local`, `internal`, `home`, `lan`, `corp`, `test`, `invalid`, `arpa` or `onion` is refused by its name, whatever it would resolve to. That includes `home.arpa` and every other name under `.arpa`, and trailing dots do not change it, so `localhost..` is refused like `localhost`. The same list is used by the validator package and by the hosted validator.
+- When a name resolves to several addresses, every answer is checked and the tool connects to the first one.
+- The tool sends `Accept-Encoding: gzip, deflate, br` and decodes responses with no Content-Encoding, `identity`, `gzip`, `x-gzip`, `deflate` or `br`. `deflate` is read as the zlib format that HTTP specifies, so a server that sends a raw deflate stream under that name, which some servers do, gives a decoding error. A response with any other Content-Encoding, `zstd` for example, is rejected, and the run ends with exit code 2.
 - The command-line tool follows at most 5 redirects.
 - When elements are nested more than 1024 levels deep, the extraction stops with exit code 2. This holds in the HTML page, in a raw HTML block written inside the Markdown, across raw elements left open between Markdown blocks or in the Markdown's own structure.
 - The matching stops the same way when more than 1 000 000 similar block pairs would have to be considered. The library `limits` default to the same two values for block pairs and similar block pairs. `maxSimilarityWork` has no default bound.
@@ -286,12 +288,12 @@ Only after that check does it create the GitHub release with the verified tarbal
 GitHub Actions publishes every version from 0.1.2 on with npm trusted publishing, and each one carries a provenance attestation. To check one, install it in an empty directory and ask npm to verify the signatures. Replace the version with the one you want to check.
 
 ```sh
-mkdir verify-mpc && cd verify-mpc && npm init -y && npm install markdown-parity-check@0.2.44 --ignore-scripts && npm audit signatures
+mkdir verify-mpc && cd verify-mpc && npm init -y && npm install markdown-parity-check@0.2.45 --ignore-scripts && npm audit signatures
 ```
 
 `npm audit signatures` checks the registry signature and the provenance attestation of each installed package that has one. The attestation of this package names three things to compare with what you expect: the repository, the workflow file `.github/workflows/release.yml` and the commit that produced the tarball. Versions up to and including 0.2.43 were built in `github.com/erekola/markdown-parity-check`, before the repository moved to the turva-dev organization on 2026-11-25. Every later release is built in `github.com/turva-dev/markdown-parity-check`. The npm version page shows them under Provenance.
 
-Tag `v0.2.44` must point at that same commit, and `gh api repos/turva-dev/markdown-parity-check/commits/v0.2.44 --jq .sha` prints it. A mismatch is a reason not to use that version. Provenance proves which workflow built a release and from which commit. It does not prove that the code is safe, so reading the source and the dependencies stays your job.
+Tag `v0.2.45` must point at that same commit, and `gh api repos/turva-dev/markdown-parity-check/commits/v0.2.45 --jq .sha` prints it. A mismatch is a reason not to use that version. Provenance proves which workflow built a release and from which commit. It does not prove that the code is safe, so reading the source and the dependencies stays your job.
 
 ## Security
 

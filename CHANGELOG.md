@@ -2,9 +2,27 @@
 
 Each section is the change list of one release. The release workflow uses the section of the released version as the GitHub release notes and stops the release when that section is missing.
 
+## 0.2.45 (2026-12-01)
+
+Fixes from the 2026-12-01 repository review. Each fix to how the tool reads, compares or reports has a test that failed on 0.2.44. Two behavior changes move which inputs pass and are labeled below. The rest corrects an output or a wrong rejection.
+
+- Behavior change: a plus, minus or Unicode minus sign directly in front of a currency symbol is part of the number. `-$50` against `$50`, `-€120` against `€120` and a Unicode minus sign then `$50` against `$50` are now a `NUMBER_CHANGED` error and exit code 1. Up to 0.2.44 the sign was dropped, so they were a `TEXT_MINOR_CHANGED` warning and exit code 0, although `-120 EUR` against `120 EUR` was already an error. A minus sign in front of a letter, as in `f(x) = -x` against `f(x) = x`, stays a warning.
+- Behavior change: the address policy blocks every name whose last label is `localhost`, `localdomain`, `local`, `internal`, `home`, `lan`, `corp`, `test`, `invalid`, `arpa` or `onion`, which is the list of the validator package and of the hosted validator. It blocks `home.arpa` and every other `.arpa` name, `router.lan`, `a.corp`, `x.localdomain` and a host written with more than one trailing dot such as `localhost..`. Up to 0.2.44 only `localhost`, `.localhost`, `.local`, `.internal` and `.home.arpa` were blocked by name. Every DNS answer was and is checked as well, so a name that resolved to a private address was already refused. The change stops the lookup itself. The test suite names its fake hosts under `.example` now, because `.test` is blocked.
+- A link that a base hiding user information resolves is shown as it was written, also when it is written as `https:subpage`. That form parses as an absolute address on its own and as a relative one against an `https` base, and 0.2.44 showed the resolved address, password included, in the `before` field of the JSON report. A target now counts as absolute only when every kind of base leaves it unchanged.
+- An unquoted attribute value that holds slashes, as in `<svg data-url=https://example.com/>HIDDEN</svg>` or `<a href=/docs/page>`, is read as part of the tag. micromark ends such a value at the first slash, so the tag was plain text and its content was compared as visible. A trailing slash in an unquoted value is no longer read as a self-closing tag.
+- A left-out `svg` written as `<svg/>` inside another `svg` no longer takes the closing tag of the outer one, so `<svg><svg/>hidden</svg>` hides its text as the HTML side does.
+- A front matter fence that closes at once with a `...` line is stripped under `--front-matter strip`. Before, a document made of `---`, `...` and a body kept the `...` line as a paragraph and failed with `BLOCK_ADDED`. A pair of `---` lines with nothing between them is still no front matter.
+- A meta charset that the runtime reads as UTF-16 on a page that reads as ASCII is read as UTF-8, as `utf-16` already was. This now holds for `ucs-2`, `unicode`, `csunicode` and `iso-10646-ucs-2` as well. A Content-Type parameter that only ends in `charset`, such as `x-charset=windows-1252`, is no longer read as the charset.
+- `resolveLimits` takes the default for a member that is present and `undefined`. It threw a `TypeError` before.
+- The command-line error report now tells which tokens are option values. `--format json --selector --format` gives a JSON error report, and `--selector --url --format json` reports the mode `offline` instead of `url`, because the `--url` is the value of `--selector`.
+- Removed code that nothing used: the `similarity` function of `src/align.ts`, the `maskUrl` re-export of `src/run.ts` and an unused helper of `test/compare-links.test.ts`. The package entry point is unchanged.
+- README: the address policy list, the first-answer rule for names with several addresses, the zlib reading of `deflate` and the sign rule are stated. SECURITY.md records the provenance check of every version from 0.1.2 on and the `npm audit` result of 2026-12-01.
+- `docs/starlight.md`, which is not in the npm package, says that a code line marked as inserted or deleted gets no marker when it is empty or when its first span that is not an indent span does not start with text. The code already did so.
+- Tests: `test/review-1201.test.ts` holds the red-then-green cases. `test/review-0237.test.ts` now asserts what an empty fence does instead of only comparing two line endings, and `test/oracle-1123.test.ts` writes links into its files and adds fixed bases for the link case, so a leak of a password from a base address, as in the third item above, is found.
+
 ## 0.2.44 (2026-11-29)
 
-The repository moved from the erekola account to the turva-dev organization on 2026-11-25, and this release carries the new address. The code is unchanged. Every report and exit code stays as in 0.2.43.
+The repository moved from the erekola account to the turva-dev organization on 2026-11-25, and this release carries the new address. The code is unchanged. The check results and exit codes stay as in 0.2.43. Only the `toolVersion` field of a report moves to 0.2.44.
 
 - `package.json` names `github.com/turva-dev/markdown-parity-check` in `homepage`, `repository` and `bugs`. The README clone command and its links to `docs/starlight.md` and to turva-worker name the new addresses too.
 - The release check in the README and in SECURITY.md says which repository a provenance attestation names: `github.com/erekola/markdown-parity-check` for versions up to and including 0.2.43, and `github.com/turva-dev/markdown-parity-check` for every later release.

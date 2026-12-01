@@ -20,7 +20,7 @@ export interface Harness {
 }
 
 export async function startHarness(): Promise<Harness> {
-  const host = 'parity.test';
+  const host = 'parity.example';
   const server = http.createServer((req, res) => {
     const accept = req.headers['accept'] ?? '';
     const wantsMd = accept.includes('text/markdown');
@@ -155,12 +155,12 @@ export async function startHarness(): Promise<Harness> {
   const port = (server.address() as AddressInfo).port;
   const resolver: Resolver = async (hostname) => {
     if (hostname === host) return [{ address: '127.0.0.1', family: 4 }];
-    if (hostname === 'private-name.test') return [{ address: '192.168.1.10', family: 4 }];
-    if (hostname === 'mixed-name.test') return [{ address: '93.184.216.34', family: 4 }, { address: '127.0.0.1', family: 4 }];
-    if (hostname === 'v6-loopback.test') return [{ address: '::1', family: 6 }];
-    if (hostname === 'v6-mapped.test') return [{ address: '::ffff:10.0.0.1', family: 6 }];
-    if (hostname === 'public-name.test') return [{ address: '93.184.216.34', family: 4 }];
-    if (hostname === 'slow-dns.test') return new Promise((resolve) => setTimeout(() => resolve([{ address: '93.184.216.34', family: 4 }]), 400));
+    if (hostname === 'private-name.example') return [{ address: '192.168.1.10', family: 4 }];
+    if (hostname === 'mixed-name.example') return [{ address: '93.184.216.34', family: 4 }, { address: '127.0.0.1', family: 4 }];
+    if (hostname === 'v6-loopback.example') return [{ address: '::1', family: 6 }];
+    if (hostname === 'v6-mapped.example') return [{ address: '::ffff:10.0.0.1', family: 6 }];
+    if (hostname === 'public-name.example') return [{ address: '93.184.216.34', family: 4 }];
+    if (hostname === 'slow-dns.example') return new Promise((resolve) => setTimeout(() => resolve([{ address: '93.184.216.34', family: 4 }]), 400));
     throw new Error(`ENOTFOUND ${hostname}`);
   };
   return {

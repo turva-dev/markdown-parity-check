@@ -89,7 +89,12 @@ export const DEFAULT_LIMITS: Readonly<AlignmentLimits> = Object.freeze({
  * compare.ts can resolve the same limits once and thread maxSimilarityWork into its own link-pairing budget
  * (0.2.16). */
 export function resolveLimits(limits: Partial<AlignmentLimits> | undefined): AlignmentLimits {
-  const out = { ...DEFAULT_LIMITS, ...(limits ?? {}) };
+  // A member that is present and undefined takes the default, as an omitted one does (0.2.45, R22.1): spreading it
+  // would have replaced the default by undefined.
+  const out: AlignmentLimits = { ...DEFAULT_LIMITS };
+  for (const [k, v] of Object.entries(limits ?? {})) {
+    if (v !== undefined) (out as unknown as Record<string, unknown>)[k] = v;
+  }
   for (const [k, v] of Object.entries(out)) {
     if (typeof v !== 'number' || Number.isNaN(v) || v <= 0) throw new TypeError(`Alignment limit ${k} must be a positive number (got ${String(v)}).`);
   }
@@ -128,11 +133,6 @@ function dice(ta: TokenCounts, tb: TokenCounts): number {
   return (2 * inter) / (ta.total + tb.total);
 }
 
-/** Dice coefficient over word tokens of the loose text. */
-export function similarity(a: Block, b: Block): number {
-  if (a.loose === '' || b.loose === '') return 0;
-  return dice(tokens(a.loose), tokens(b.loose));
-}
 
 /** Checks the block counts against the block pair limit (MAX_ALIGNMENT_PAIRS by default) before any
  * work is done. */

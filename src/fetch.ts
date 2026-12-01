@@ -123,7 +123,8 @@ function decoderFor(label: string): InstanceType<typeof TextDecoder> | null {
 }
 
 function headerCharset(contentType: string | null): string | null {
-  const m = /charset=([^;]+)/i.exec(contentType ?? '');
+  // A parameter of its own: a name that merely ends in "charset" (x-charset=...) is another parameter (0.2.45, R21.3).
+  const m = /(?:^|;)[ \t]*charset=([^;]+)/i.exec(contentType ?? '');
   return m?.[1] === undefined ? null : m[1].trim().replace(/^"|"$/g, '').toLowerCase();
 }
 
@@ -143,7 +144,10 @@ function metaCharset(buf: Buffer): string | null {
       const m = /charset\s*=\s*["']?\s*([^\s"'>;/]+)/i.exec(attrs.get('content') ?? '');
       if (m) label = m[1]!.toLowerCase();
     }
-    if (label && decoderFor(label)) return label.startsWith('utf-16') ? 'utf-8' : label;
+    // Every label the runtime reads as UTF-16 (utf-16, ucs-2, unicode, csunicode, ...) is read as UTF-8, because a page
+    // that can be read this far as ASCII is not UTF-16. Up to 0.2.44 only labels that began with "utf-16" were.
+    const known = label ? decoderFor(label) : null;
+    if (label && known) return known.encoding === 'utf-16le' || known.encoding === 'utf-16be' ? 'utf-8' : label;
   }
   return null;
 }
