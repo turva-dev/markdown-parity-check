@@ -195,7 +195,12 @@ const LOCAL_NAME_LABELS: ReadonlySet<string> = new Set(['localhost', 'localdomai
 
 export function assertPublicHost(hostname: string): void {
   // Every trailing dot goes, so localhost.. and foo.localhost.. are read as localhost and foo.localhost (0.2.45, R5.3).
-  let h = hostname.toLowerCase().replace(/\.+$/, '');
+  // An index scan and not /\.+$/: that pattern rescans a run of dots from every dot in it and is quadratic when the
+  // run is followed by another character (CodeQL js/polynomial-redos, code scanning alert 8, 0.2.46).
+  let h = hostname.toLowerCase();
+  let end = h.length;
+  while (end > 0 && h.charCodeAt(end - 1) === 0x2e) end -= 1;
+  h = h.slice(0, end);
   if (h.startsWith('[') && h.endsWith(']')) h = h.slice(1, -1);
   if (h === '' || LOCAL_NAME_LABELS.has(h.slice(h.lastIndexOf('.') + 1))) {
     throw new BlockedAddressError(`Host "${hostname}" is a local name and is not fetched.`);

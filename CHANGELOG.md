@@ -2,6 +2,12 @@
 
 Each section is the change list of one release. The release workflow uses the section of the released version as the GitHub release notes and stops the release when that section is missing.
 
+## 0.2.46 (2026-12-01)
+
+The trailing-dot strip in the address policy runs in linear time. It closes CodeQL code scanning alert 8 (js/polynomial-redos).
+
+- `assertPublicHost` removed trailing dots from a host name with a regular expression that could take quadratic time on a name made of many dots. It now scans from the end of the name for the last character that is not a dot. The verdict is the same for every name: `localhost..` is still read as `localhost`, and a name that is only dots is still refused. A new test block, `assertPublicHost trailing dots (0.2.46)`, covers both and a long run of dots.
+
 ## 0.2.45 (2026-12-01)
 
 Fixes from the 2026-12-01 repository review. Each fix to how the tool reads, compares or reports has a test that failed on 0.2.44. Two behavior changes move which inputs pass and are labeled below. The rest corrects an output or a wrong rejection.

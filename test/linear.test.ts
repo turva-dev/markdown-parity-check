@@ -13,7 +13,7 @@
 
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { expandIPv6, isPublicIPv6 } from '../src/netguard.js';
+import { assertPublicHost, expandIPv6, isPublicIPv6 } from '../src/netguard.js';
 import { excerpt, findUserinfoSpans, insideHiddenUrlPart, insideParenUserinfo, maskBareUserinfo, maskHref, maskMovedUserinfoTokens, maskParenUserinfo, redactText, stripControlChars } from '../src/normalize.js';
 
 const OLD_URL_IN_TEXT = /(?:[a-z][a-z0-9+.-]*:\/\/[^\s<>"'()]+|www\.[^\s<>"'()]+|(?<![\w/])\/[^\s<>"'()]*[?#][^\s<>"'()]*|[^\s<>"'()]*\?[\w%.-]+=[^\s<>"'()]*|[\/\\]{2}[^\s<>"'()\/\\?#@]*@[^\s<>"'()]*|(?:https?|ftp|wss?|file):[\/\\]*[^\s<>"'()\/\\?#@]*@[^\s<>"'()]*|(?<![\w.-])(?:localhost|(?:\d{1,3}\.){3}\d{1,3}|(?:[a-z0-9_-]+\.)+(?:[a-z]{2,}|xn--[a-z0-9-]+))(?::\d+)?(?:[\/\\]|#(?=[^\s<>"'()]*=))[^\s<>"'()]*)/giu;
@@ -443,5 +443,40 @@ describe('insideParenUserinfo is linear and gives the same answers (0.2.31)', ()
       }
       agree(text, [...ats], `generated #${i} (seed 20261104)`);
     }
+  });
+});
+
+// 0.2.46: assertPublicHost drops the trailing dots of a name with an index scan instead of /\.+$/, which CodeQL
+// flagged as js/polynomial-redos (code scanning alert 8). The old strip is the reference: a name and the name the old
+// strip made of it get the same verdict, and a long run of dots followed by another character stays fast.
+describe('assertPublicHost trailing dots (0.2.46)', () => {
+  const oldStrip = (h: string): string => h.toLowerCase().replace(/\.+$/, '');
+  const blocked = (h: string): boolean => {
+    try {
+      assertPublicHost(h);
+      return false;
+    } catch {
+      return true;
+    }
+  };
+  it('gives a name the verdict of the name the old strip made of it', () => {
+    const names = ['localhost', 'localhost.', 'localhost..', 'foo.localhost...', '.', '...', '', 'example.com', 'example.com.',
+      'example.com...', 'a..b', 'a..b.', 'LOCALHOST.', 'Foo.Home.ARPA..', '127.0.0.1.', '127.0.0.1..', '8.8.8.8.', 'x.lan.', 'lan',
+      '[::1]', 'internal.', 'example.internal..', '.x', '..x', 'x.y.z...'];
+    for (const h of names) assert.equal(blocked(h), blocked(oldStrip(h)), JSON.stringify(h));
+  });
+  it('takes near linear time on a long run of dots followed by another character', () => {
+    const run = (n: number): number => {
+      const t0 = performance.now();
+      assert.equal(blocked('.'.repeat(n) + 'x'), false);
+      assert.equal(blocked('localhost' + '.'.repeat(n)), true);
+      return performance.now() - t0;
+    };
+    run(5_000);
+    const tSmall = run(25_000);
+    const tBig = run(200_000);
+    // 8x the dots: linear is 8x and the old pattern is 64x. The allowance of 30x and the floors keep a loaded runner
+    // and a fast machine's timer noise out of the ratio, as in the tests above.
+    assert.ok(tBig < Math.max(tSmall, 25) * 30 + 100, `25 000 dots took ${tSmall.toFixed(1)} ms, 200 000 dots took ${tBig.toFixed(1)} ms`);
   });
 });
