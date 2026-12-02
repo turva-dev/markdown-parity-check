@@ -15,6 +15,10 @@ export interface Link {
   /** The base the target was resolved against hides user information, so a report shows rawHref in place of
    * resolved (markBaseMaskedLinks). Never compared. */
   baseMasked?: boolean;
+  /** A relative target that only the HTML page's own <base href> resolved, with no base URL given by the caller. The
+   * Markdown side has no such base, so the same written target there cannot be confirmed to point to the same place
+   * (compare.ts). Never shown. */
+  viaDeclaredBase?: boolean;
   /** The link was made by GFM out of a hidden part of a URL (a query value, the fragment or user information), so
    * a report shows neither its text nor its target. See insideHiddenUrlPart in normalize.ts. */
   masked?: boolean;

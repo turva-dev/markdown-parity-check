@@ -1047,7 +1047,8 @@ export function movedUserinfoSpansOf(text: string): UserinfoSpan[] {
   const spans: UserinfoSpan[] = [];
   if (!text.includes('@')) return spans;
   const plain = text.replace(CONTROL_CHARS, (m) => 'a'.repeat(m.length));
-  const tokens = /[^\s<>"]+/gu;
+  // The same token as maskMovedUserinfoTokens reads: a tab right after a colon does not end it (0.2.47).
+  const tokens = /(?:[^\s<>"]|(?<=:)\t)+/gu;
   for (let t = tokens.exec(plain); t !== null; t = tokens.exec(plain)) {
     const token = t[0];
     if (!token.includes('@')) continue;
@@ -1171,8 +1172,9 @@ export function maskHref(href: string): string {
 const SPECIAL_SCHEMES = new Set(['ftp', 'file', 'http', 'https', 'ws', 'wss']);
 
 /** Leading characters a reader does not see but the URL parser keeps: the Unicode white space, U+0085, U+180E,
- * U+200B and U+FFFD, which the Markdown parser writes for a NUL. */
-const EDGE_INVISIBLE = new RegExp('^[\\s' + String.fromCharCode(0x85, 0x180e, 0x200b, 0xfffd) + ']+');
+ * U+200B and U+FFFD, which the Markdown parser writes for a NUL, and since 0.2.47 every format character (category Cf,
+ * such as U+2060, U+200C, U+200D, U+200E and U+00AD) and every default-ignorable code point. */
+const EDGE_INVISIBLE = new RegExp('^[\\s' + String.fromCharCode(0x85, 0x180e, 0x200b, 0xfffd) + '\\p{Cf}\\p{Default_Ignorable_Code_Point}]+', 'u');
 
 /**
  * What a report shows in place of a link target whose user information the URL parser and a person may read at

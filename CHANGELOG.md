@@ -2,6 +2,21 @@
 
 Each section is the change list of one release. The release workflow uses the section of the released version as the GitHub release notes and stops the release when that section is missing.
 
+## 0.2.47 (2026-12-02)
+
+Fixes from the outside review of 2026-12-02. Each one has a test that failed on 0.2.46. Four changes move which inputs pass or stop and are labeled below.
+
+- Behavior change: a doctype with any white space between `<!doctype` and `html` is HTML in the delivery check. Up to 0.2.46 only a gap of 19 characters or fewer was seen, so a response served as `text/markdown` with a longer gap passed `DELIVERY_MARKDOWN_IS_HTML`, and a `--strict` URL run of a page with that doctype exited 0 when the content was otherwise equal. It is now `DELIVERY_MARKDOWN_IS_HTML` and exit code 1.
+- Behavior change: in local-file mode with no `--base-url`, a relative link that only the page's own `<base href>` resolves, written the same in the Markdown, is a `LINK_UNVERIFIED` warning. The Markdown has no base, so equal text did not show that both point to the same place, and 0.2.46 reported nothing. The warning fails a `--strict` run. Giving `--base-url` makes both sides resolve, as before.
+- Behavior change: a document whose raw HTML blocks leave elements open over so many later blocks that the elements written in front of those blocks add up to more than the 2 MiB limit `MAX_RAW_WRAPPER_WORK` stops the run with exit code 2 and the message `Raw HTML wrapper limit exceeded`. Each raw block is read behind the open elements, so the work grew with stack depth times block count: 18 KiB of Markdown took 1.2 s on 0.2.46. A deep stack over a few hundred blocks and a shallow one over thousands still run.
+- Behavior change: `--output` writes through a temporary file whose name is random, opened so that an existing file is never reused, and the error path removes that file only when this run created it. Up to 0.2.46 the name was made of the process id and the clock, and the error path deleted whatever file had that name.
+- A format character such as U+2060, U+200C, U+200D, U+200E or U+00AD in front of `//user:secret@host` no longer shows the user information in a link finding. The leading-character rule covers every format character and default-ignorable code point now, not only a short list.
+- A colon followed by a tab in front of `secret@host/path` is masked in a link finding, as the README says. The e-mail link that the Markdown parser reads out of such text was shown with its address.
+- A source address that holds a space in its query or fragment is masked in the report when the library caller passes it unmasked. A selector that holds an `@` is read as an address before it is cut to 120 characters, so a cut inside a password no longer leaves part of it, and a selector written without a scheme is no longer shown whole in the extraction strategy.
+- The release check `tools/release-check.ts`, which is not part of the package, refuses a `dist.tarball` that is not https or is on another host than the registry, gives each request a 60 s limit, and refuses a download that announces or turns out to be more than 16 MiB, or a version record over 4 MiB.
+- README: the delivery check, the `<base href>` warning, the raw HTML limit, `--output`, the selector and the leading format characters are described.
+- Tests: the new ones are in `test/review-1202.test.ts`. Two older tests changed with the behavior above: the registry fixture of `test/review-1023.test.ts` names a tarball on the registry host, and the deep wrapper stack of `test/review-0222.test.ts` may now stop on either limit.
+
 ## 0.2.46 (2026-12-01)
 
 The trailing-dot strip in the address policy runs in linear time. It closes CodeQL code scanning alert 8 (js/polynomial-redos).

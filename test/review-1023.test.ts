@@ -396,8 +396,9 @@ describe('release check registry shape (K8)', () => {
     await rejects('{"version":"2.0.0","dist":{"tarball":"https://t.test/p.tgz"}}', /Registry returned version 2\.0\.0/);
   });
   it('still returns a well formed record', async () => {
-    const d = await fetchRegistryVersion('https://registry.test', 'pkg', '1.0.0', reply('{"version":"1.0.0","dist":{"tarball":"https://t.test/p.tgz","integrity":"sha512-x","shasum":"ab"}}'));
-    assert.deepEqual(d, { tarball: 'https://t.test/p.tgz', integrity: 'sha512-x', shasum: 'ab' });
+    // The tarball is on the registry host since 0.2.47 (review-1202.test.ts, F12).
+    const d = await fetchRegistryVersion('https://registry.test', 'pkg', '1.0.0', reply('{"version":"1.0.0","dist":{"tarball":"https://registry.test/p.tgz","integrity":"sha512-x","shasum":"ab"}}'));
+    assert.deepEqual(d, { tarball: 'https://registry.test/p.tgz', integrity: 'sha512-x', shasum: 'ab' });
   });
   it('downloadVerified refuses a record without integrity and shasum with a ReleaseCheckError', async () => {
     const fetchFn: FetchLike = async () => ({ status: 200, text: async () => '', arrayBuffer: async () => new ArrayBuffer(1) });

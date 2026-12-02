@@ -3,7 +3,7 @@
 import type { Finding } from './model.js';
 import type { Report, SourceMeta } from './run.js';
 import { TOOL_NAME } from './version.js';
-import { movedUserinfoMask, redactText } from './normalize.js';
+import { maskUrl, movedUserinfoMask, redactText } from './normalize.js';
 
 /** Reporting boundary: every string that leaves the tool goes through redactText. Internal comparison
  * has already happened on the original values. */
@@ -21,7 +21,9 @@ function withSourceAddressesMasked(report: Report): Report {
     const out: SourceMeta = { ...s };
     for (const k of ['url', 'requestedUrl', 'baseUrl'] as const) {
       const v = out[k];
-      if (typeof v === 'string') out[k] = movedUserinfoMask(v) ?? v;
+      // An address that maskUrl accepts is masked the way the CLI masks it before the report (0.2.47): a query value
+      // or a fragment that holds a space was shown from the space on.
+      if (typeof v === 'string') out[k] = movedUserinfoMask(v) ?? maskUrl(v);
     }
     return out;
   };

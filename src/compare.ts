@@ -250,6 +250,8 @@ function compareLinks(out: Finding[], h: Block, m: Block, bothBases: boolean, ma
       // Neither side resolved, and relativeHrefRelation found a difference no base can remove.
       const diff = hrefDifference(hl.rawHref, ml.rawHref);
       out.push({ code: 'LINK_TARGET_CHANGED', severity: 'error', direction: 'both', message: `Link "${text}" points to a different relative target (${diff} differs).`, html: side(h), markdown: side(m), before: linkHref(hl, hl.rawHref), after: linkHref(ml, ml.rawHref) });
+    } else if (hl.viaDeclaredBase === true && trimHref(hl.rawHref) === trimHref(ml.rawHref)) {
+      out.push({ code: 'LINK_UNVERIFIED', severity: 'warning', direction: 'both', message: `Link "${text}" is written the same on both sides, but the HTML declares a <base href> and no base URL is known for the Markdown, so the two relative targets cannot be confirmed to point to the same place. Give --base-url to compare them.`, html: side(h), markdown: side(m), before: linkHref(hl, hl.rawHref), after: linkHref(ml, ml.rawHref) });
     } else {
       out.push({ code: 'LINK_UNVERIFIED', severity: 'warning', direction: 'both', message: bothBases ? `Link "${text}" could not be resolved on one side.` : `Link "${text}" differs textually and no base URL is known, so relative and absolute forms cannot be confirmed equal.`, html: side(h), markdown: side(m), before: linkHref(hl, hl.rawHref), after: linkHref(ml, ml.rawHref) });
     }
@@ -263,6 +265,9 @@ function compareLinks(out: Finding[], h: Block, m: Block, bothBases: boolean, ma
 function sameTarget(a: Link, b: Link): boolean {
   if (a.resolved !== null && b.resolved !== null) return a.resolved === b.resolved;
   if (a.resolved === null && b.resolved === null) return relativeHrefRelation(a.rawHref, b.rawHref) === 'same';
+  // The HTML resolved a relative target against its own <base href> and the other side has no base: the same written
+  // target does not show that the two point to the same place (0.2.47).
+  if (a.viaDeclaredBase === true || b.viaDeclaredBase === true) return false;
   return trimHref(a.rawHref) === trimHref(b.rawHref);
 }
 

@@ -52,7 +52,26 @@ export interface TarEntry {
   content: Buffer;
 }
 
-export type FetchLike = (url: string, init?: { headers?: Record<string, string> }) => Promise<{ status: number; arrayBuffer(): Promise<ArrayBuffer>; text(): Promise<string> }>;
+/** The most bytes the check reads from the registry for one download: a tarball of this package is under 100 kB, so 16 MiB
+ * is far above any real one, and the unpacked limit below stays the second bound (F12 of the 2026-12-02 review). */
+export const MAX_DOWNLOAD_BYTES = 16 * 1024 * 1024;
+/** The most bytes of a version record, which is a few kilobytes of JSON. */
+export const MAX_RECORD_BYTES = 4 * 1024 * 1024;
+/** Time limits of one registry request, so a server that stops answering does not hold the job until its own timeout. */
+export const REQUEST_TIMEOUT_MS = 60 * 1000;
+
+export type FetchLike = (
+  url: string,
+  init?: { headers?: Record<string, string>; signal?: AbortSignal },
+) => Promise<{ status: number; arrayBuffer(): Promise<ArrayBuffer>; text(): Promise<string>; headers?: { get(name: string): string | null } }>;
+
+/** Throws when the response announces more than `limit` bytes. A response with no length header is checked after the read. */
+function checkAnnouncedSize(res: { headers?: { get(name: string): string | null } }, limit: number, what: string, url: string): void {
+  const announced = res.headers?.get('content-length');
+  if (announced === null || announced === undefined) return;
+  const n = Number(announced);
+  if (Number.isFinite(n) && n > limit) throw new ReleaseCheckError(`${what} for ${url} announces ${n} bytes, more than the limit of ${limit}.`);
+}
 
 export function sha512Integrity(buf: Buffer): string {
   return `sha512-${crypto.createHash('sha512').update(buf).digest('base64')}`;
@@ -166,15 +185,18 @@ export async function fetchRegistryVersion(registry: string, name: string, versi
   const url = `${base}/${encodedName}/${encodeURIComponent(version)}`;
   let res: Awaited<ReturnType<FetchLike>>;
   try {
-    res = await fetchFn(url, { headers: { accept: 'application/json' } });
+    res = await fetchFn(url, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
   } catch (err) {
     throw new ReleaseCheckError(`Registry request failed for ${url}: ${(err as Error).message}`);
   }
   if (res.status === 404) return null;
   if (res.status !== 200) throw new ReleaseCheckError(`Registry returned HTTP ${res.status} for ${url}; not treating this as a missing version.`, res.status);
+  checkAnnouncedSize(res, MAX_RECORD_BYTES, 'Registry response', url);
   let parsed: unknown;
   try {
-    parsed = JSON.parse(await res.text());
+    const body = await res.text();
+    if (Buffer.byteLength(body, 'utf8') > MAX_RECORD_BYTES) throw new Error(`the response is longer than ${MAX_RECORD_BYTES} bytes`);
+    parsed = JSON.parse(body);
   } catch (err) {
     throw new ReleaseCheckError(`Registry response for ${url} is not JSON: ${(err as Error).message}`);
   }
@@ -189,18 +211,32 @@ export async function fetchRegistryVersion(registry: string, name: string, versi
   if (dist.shasum !== undefined && typeof dist.shasum !== 'string') throw new ReleaseCheckError(`Registry response for ${url} has a dist.shasum that is not a string.`);
   if (data.version !== undefined && typeof data.version !== 'string') throw new ReleaseCheckError(`Registry response for ${url} has a version that is not a string.`);
   if (data.version !== undefined && data.version !== version) throw new ReleaseCheckError(`Registry returned version ${data.version} for ${url}.`);
+  // The tarball is fetched from where the record says, so the record may only name the registry that was asked, over https.
+  let tarballUrl: URL;
+  let registryUrl: URL;
+  try {
+    tarballUrl = new URL(dist.tarball);
+    registryUrl = new URL(registry);
+  } catch {
+    throw new ReleaseCheckError(`Registry response for ${url} has a dist.tarball that is not an address.`);
+  }
+  if (tarballUrl.protocol !== 'https:') throw new ReleaseCheckError(`Registry response for ${url} has a dist.tarball that is not an https address.`);
+  if (tarballUrl.host !== registryUrl.host) throw new ReleaseCheckError(`Registry response for ${url} has a dist.tarball on another host than the registry (${tarballUrl.host}); it is not downloaded.`);
   return dist as RegistryVersion;
 }
 
 export async function downloadVerified(dist: RegistryVersion, fetchFn: FetchLike): Promise<Buffer> {
   let res: Awaited<ReturnType<FetchLike>>;
   try {
-    res = await fetchFn(dist.tarball);
+    res = await fetchFn(dist.tarball, { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
   } catch (err) {
     throw new ReleaseCheckError(`Tarball download failed for ${dist.tarball}: ${(err as Error).message}`);
   }
   if (res.status !== 200) throw new ReleaseCheckError(`Tarball download returned HTTP ${res.status} for ${dist.tarball}.`, res.status);
-  const buf = Buffer.from(await res.arrayBuffer());
+  checkAnnouncedSize(res, MAX_DOWNLOAD_BYTES, 'Tarball download', dist.tarball);
+  const body = await res.arrayBuffer();
+  if (body.byteLength > MAX_DOWNLOAD_BYTES) throw new ReleaseCheckError(`Tarball download for ${dist.tarball} is ${body.byteLength} bytes, more than the limit of ${MAX_DOWNLOAD_BYTES}.`);
+  const buf = Buffer.from(body);
   if (!dist.integrity && !dist.shasum) throw new ReleaseCheckError('Registry record has neither dist.integrity nor dist.shasum; cannot verify the tarball.');
   if (dist.integrity) {
     if (!dist.integrity.startsWith('sha512-')) throw new ReleaseCheckError(`Unsupported integrity algorithm in ${dist.integrity.split('-')[0]}; expected sha512.`);

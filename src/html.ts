@@ -776,8 +776,11 @@ function pickRoot(doc: Document, selector: string | undefined, notes: string[], 
       throw new HtmlExtractError(`Invalid selector: ${quotes ? 'the selector is not repeated, because it holds a URL with user information, a query value or a fragment' : capValue((err as Error).message)}`, selectorValue(selector));
     }
     if (matches.length === 0) throw new HtmlExtractError('Selector matched no element.', selectorValue(selector));
-    if (matches.length > 1) notes.push(`Selector "${capValue(selector)}" matched ${matches.length} elements; the first in document order was used.`);
-    return { root: matches[0] as Element, strategy: `selector:${capValue(selector)}`, confidence: 'high' };
+    // The selector is read as an address before it is cut to 120 characters (0.2.47): a cut that fell inside a password
+    // left a part of it with no at sign to recognize, and a selector that was written without a scheme showed whole.
+    const shown = capValue(selectorValue(selector));
+    if (matches.length > 1) notes.push(`Selector "${shown}" matched ${matches.length} elements; the first in document order was used.`);
+    return { root: matches[0] as Element, strategy: `selector:${shown}`, confidence: 'high' };
   }
   // A candidate the page hides is not its main content. Up to 0.2.12 the first candidate was taken as it was, so a
   // hidden <main> before the visible one was compared in its place and the visible content not at all. Candidates
@@ -833,9 +836,14 @@ export function extractHtml(source: string, options: HtmlExtractOptions = {}): E
   const issues: ExtractionIssue[] = [];
   const baseEl = selectOne('base[href]', doc.children) as AnyNode | null;
   let base: string | null = options.baseUrl ?? null;
+  // The page declares a base that the caller did not give (0.2.47): the Markdown side cannot know it.
+  let declaredBase = false;
   if (baseEl instanceof Element && baseEl.attribs['href']) {
     const resolved = resolveHref(baseEl.attribs['href'], base);
-    if (resolved) base = resolved;
+    if (resolved) {
+      declaredBase = base === null;
+      base = resolved;
+    }
   }
   const { root, strategy, confidence } = pickRoot(doc, options.selector, notes, issues);
   const lineStarts = [0];
@@ -851,6 +859,11 @@ export function extractHtml(source: string, options: HtmlExtractOptions = {}): E
   // branch reads only <li> children, and a root list would lose any other content it holds.
   if (HEADING_RE.test(root.name) || root.name === 'li' || root.name === 'table' || root.name === 'pre' || (profile === 'starlight' && root.name === 'starlight-tabs')) handleBlock(ctx, root);
   else walk(ctx, root);
+  // A relative link that only the page's own <base href> resolved is marked, because the comparison cannot tell where
+  // the same text points on the other side (compare.ts, 0.2.47).
+  if (declaredBase) {
+    for (const b of ctx.blocks) for (const l of b.links) if (l.resolved !== null && resolveHref(l.rawHref, null) === null) l.viaDeclaredBase = true;
+  }
   // The written <base href> is read too: its resolved form has lost the backslash that marks the shape.
   markBaseMaskedLinks(ctx.blocks, [options.baseUrl, base, baseEl instanceof Element ? baseEl.attribs['href'] : null], options.baseMasked ?? false);
   return { blocks: ctx.blocks, strategy: profile === 'generic' ? strategy : `${strategy};profile:starlight`, confidence, notes, issues };

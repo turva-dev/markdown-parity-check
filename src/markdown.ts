@@ -26,6 +26,14 @@ export interface MarkdownExtractOptions {
 
 export class MarkdownExtractError extends Error {}
 
+/** The most characters of open-element prefix the raw HTML blocks of one document may be read with, summed over all of
+ * them (0.2.47). Every raw HTML block is read behind the elements that earlier blocks left open, so a stack of d open
+ * elements read again for each of b blocks costs d times b: 18 KiB of Markdown took 1.2 s on 0.2.46. A document that
+ * needs more than this is not one a reader writes by hand, and the run stops with exit code 2 instead of spending time
+ * in proportion to depth times blocks. The limit is on the characters written in front of the blocks, so the work
+ * stays linear in the size of the document. */
+export const MAX_RAW_WRAPPER_WORK = 2 * 1024 * 1024;
+
 /** Deepest node nesting of a Markdown tree, counted with an explicit stack. */
 function treeDepth(tree: Root): number {
   let max = 0;
@@ -60,6 +68,8 @@ interface Ctx {
    * between, and a visible <a href> gives them its link. The visible ones stay in the stack because their closing
    * tags close what is open inside them. */
   wrappers: Wrapper[];
+  /** The characters of wrapper prefix written in front of the raw HTML blocks read so far, against MAX_RAW_WRAPPER_WORK. */
+  wrapperWork: number;
 }
 
 interface Wrapper {
@@ -455,6 +465,10 @@ function handleRawHtml(ctx: Ctx, value: string, line: number | undefined, listIt
   // sees the prefix only while an open element hides content or links it: with nothing of the kind open the block is
   // read on its own, as before (a long run of unclosed visible tags costs the stack but no tree per block).
   const relevant = ctx.wrappers.some((w) => w.covers || w.href !== undefined);
+  ctx.wrapperWork += prefix.length;
+  if (ctx.wrapperWork > MAX_RAW_WRAPPER_WORK) {
+    throw new MarkdownExtractError(`Raw HTML wrapper limit exceeded: the elements that raw HTML blocks leave open are written in front of every later block, and this document needs more than ${MAX_RAW_WRAPPER_WORK} characters of that. The comparison was not run; close the elements within the block that opens them.`);
+  }
   ctx.wrappers = openWrappers(prefix + value);
   if (ctx.wrappers.length > ctx.maxDepth) throw new HtmlDepthError(ctx.wrappers.length, ctx.maxDepth);
   const fragment = relevant ? prefix + value : value;
@@ -735,7 +749,7 @@ export function extractMarkdown(source: string, options: MarkdownExtractOptions 
   const maxDepth = options.maxDepth ?? MAX_NESTING_DEPTH;
   const depth = treeDepth(tree);
   if (depth > maxDepth) throw new MarkdownExtractError(`Markdown nesting depth ${depth} exceeds the limit of ${maxDepth} levels; the comparison was not run.`);
-  const ctx: Ctx = { base: options.baseUrl ?? null, source: fm.text, blocks: [], notes: [], issues: [], definitions: collectDefinitions(tree), listDepth: 0, maxDepth, wrappers: [] };
+  const ctx: Ctx = { base: options.baseUrl ?? null, source: fm.text, blocks: [], notes: [], issues: [], definitions: collectDefinitions(tree), listDepth: 0, maxDepth, wrappers: [], wrapperWork: 0 };
   const fmExcerpt = () => excerpt(fm.body.replace(/\s+/g, ' '));
   if (mode === 'strip' && fm.skippedLines > 0) {
     ctx.notes.push(`Front matter (${fm.skippedLines} lines) was stripped as requested (--front-matter strip).`);

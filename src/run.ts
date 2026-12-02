@@ -115,6 +115,17 @@ function meta(e: Extraction): ExtractionMeta {
   return { strategy: e.strategy, confidence: e.confidence, blockCount: e.blocks.length, notes: e.notes };
 }
 
+/** A doctype html at a position: any white space between the two words counts (0.2.47). Up to 0.2.46 the test read a
+ * window of 32 characters, so a doctype with 20 white space characters or more between the words was not seen. The
+ * regular expression is sticky, so each call reads from one position only and takes time in proportion to the white
+ * space it meets. */
+const DOCTYPE_HTML_AT = /<!doctype\s+html/iy;
+
+function doctypeHtmlAt(body: string, i: number): boolean {
+  DOCTYPE_HTML_AT.lastIndex = i;
+  return DOCTYPE_HTML_AT.test(body);
+}
+
 /** The body after any comments, processing instructions (an XML declaration among them) and declarations other than
  * a doctype html that come before its first content (MP-19). An unclosed comment or instruction leaves the rest as it is. */
 function afterPrologue(body: string): string {
@@ -130,7 +141,7 @@ function afterPrologue(body: string): string {
       end = body.indexOf('>', i + 2);
       if (end < 0) break;
       i = end + 1;
-    } else if (body.startsWith('<!', i) && !/^<!doctype\s+html/i.test(body.slice(i, i + 32))) {
+    } else if (body.startsWith('<!', i) && !doctypeHtmlAt(body, i)) {
       end = body.indexOf('>', i + 2);
       if (end < 0) break;
       i = end + 1;

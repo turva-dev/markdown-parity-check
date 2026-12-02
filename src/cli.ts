@@ -2,6 +2,7 @@
 // Command-line entry point. Exit codes: 0 no rejecting finding, 1 rejecting findings, 2 input, fetch,
 // parse or report error that prevented a reliable comparison.
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
@@ -411,15 +412,27 @@ function emit(report: Report, args: CliArgs, io: CliIo): void {
   // The report goes to a new file next to the target, which then replaces the target by name. Writing into the
   // target would truncate whatever file it names, also an input reached through a link (0.2.12).
   const target = path.resolve(args.output);
-  const temp = path.join(path.dirname(target), `.${path.basename(target)}.${process.pid}.${Date.now()}.tmp`);
+  // The temporary name is random, so nobody can place a file under it beforehand (0.2.47; up to 0.2.46 it was made
+  // of the process id and the clock). The file is opened with the exclusive flag, and the error path removes the
+  // temporary file only when this call created it: a file that was already there is never deleted.
+  const temp = path.join(path.dirname(target), `.${path.basename(target)}.${crypto.randomBytes(8).toString('hex')}.tmp`);
+  let created = false;
   try {
-    fs.writeFileSync(temp, text, { encoding: 'utf8', flag: 'wx' });
+    const fd = fs.openSync(temp, 'wx');
+    created = true;
+    try {
+      fs.writeFileSync(fd, text, 'utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
     fs.renameSync(temp, target);
   } catch (err) {
-    try {
-      fs.rmSync(temp, { force: true });
-    } catch {
-      // Nothing more to do: the error below names the target.
+    if (created) {
+      try {
+        fs.rmSync(temp, { force: true });
+      } catch {
+        // Nothing more to do: the error below names the target.
+      }
     }
     throw new CliError(`Cannot write report to ${echoValue(args.output)}: ${errnoText(err)}`);
   }

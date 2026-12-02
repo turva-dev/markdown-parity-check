@@ -248,7 +248,15 @@ describe('P07: a hidden raw HTML wrapper that spans Markdown blocks hides what i
 
   it('wrappers nested deeper than the limit still stop the run', () => {
     const open = '<div hidden>\n\nx\n\n'.repeat(1100);
-    assert.throws(() => check('<main><p>a</p></main>', open), /nesting depth/);
+    // Since 0.2.47 the wrapper work limit can stop a stack of this shape before the depth limit does: both are exit code 2.
+    assert.throws(() => check('<main><p>a</p></main>', open), /nesting depth|Raw HTML wrapper limit exceeded/);
+  });
+
+  it('a wrapper stack across blocks that stays under the work limit still stops on the depth limit', () => {
+    // One block leaves 1000 elements open and thirty more blocks add one each, so the depth passes
+    // 1024 while the wrapper work stays far below 2 MiB: the depth limit is what stops it.
+    const open = '<div hidden>'.repeat(1000) + '\n\nx\n\n' + '<div hidden>\n\nx\n\n'.repeat(30);
+    assert.throws(() => check('<main><p>a</p></main>', open), /nesting depth 1025 exceeds the limit/);
   });
 });
 
