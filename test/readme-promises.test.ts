@@ -11,6 +11,7 @@ import { after, before, describe, it } from 'node:test';
 import { CliError, parseCliArgs } from '../src/cli.js';
 import * as core from '../src/core.js';
 import { FetchError, fetchUrl } from '../src/fetch.js';
+import { MAX_RAW_WRAPPER_WORK } from '../src/markdown.js';
 import { run, RunError, type SourceInput } from '../src/run.js';
 import { CLI, ROOT } from './helpers.js';
 import { MD_PAGE, startHarness, type Harness } from './harness.js';
@@ -64,6 +65,7 @@ describe('README option ranges and defaults', () => {
     assert.match(README, new RegExp(`Up to ${spaced(core.MAX_ALIGNMENT_PAIRS)} block pairs`));
     assert.match(README, new RegExp(`more than ${spaced(core.MAX_SIMILARITY_CANDIDATES)} similar block pairs`));
     assert.match(README, new RegExp(`more than ${core.MAX_NESTING_DEPTH} levels deep`));
+    assert.match(README, new RegExp(`more than ${spaced(MAX_RAW_WRAPPER_WORK)} characters in one document`));
     assert.match(SECURITY, new RegExp(`at most ${spaced(core.MAX_ALIGNMENT_PAIRS)}`));
     assert.equal(core.DEFAULT_LIMITS.maxAlignmentPairs, core.MAX_ALIGNMENT_PAIRS);
     assert.equal(core.DEFAULT_LIMITS.maxSimilarityCandidates, core.MAX_SIMILARITY_CANDIDATES);

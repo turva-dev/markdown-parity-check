@@ -2,6 +2,15 @@
 
 Each section is the change list of one release. The release workflow uses the section of the released version as the GitHub release notes and stops the release when that section is missing.
 
+## 0.2.48 (2026-12-04)
+
+This release changes documentation only. No behavior changed.
+
+- The README corrects six sentences that an outside review of 2026-12-04 found to say less or other than the code does. A relative link pair that differs under every base, such as `guide` and `other`, is the error `LINK_TARGET_CHANGED` also without `--base-url`, and the warning `LINK_UNVERIFIED` covers only a pair that some base could make equal. The masked form of `ftp://corp.example\erik:password@host.example/` in an error is `ftp://***/`. The nesting depth counts the `html` and `body` elements of a page. Raw elements left open between Markdown blocks stop the run at 2 097 152 characters of written prefix, which can come before the nesting limit. The findings of the object `run` returns are already masked, and only the `sources` fields the caller passed in are kept as given. An argument error reads `--url` and `--strict` only where they stand as options, not as the value of the option before them or after a bare `--`.
+- `test/readme-promises.test.ts` holds the README number of the raw wrapper limit to `MAX_RAW_WRAPPER_WORK`.
+- `SECURITY.md` says that the registry served the provenance attestation for every version from 0.1.2 to 0.2.47, read on 2026-12-04. It stopped at 0.2.44, read on 2026-12-01.
+- The README example and the verify command name 0.2.48.
+
 ## 0.2.47 (2026-12-02)
 
 Fixes from the outside review of 2026-12-02. Each one has a test that failed on 0.2.46. Four changes move which inputs pass or stop and are labeled below.
