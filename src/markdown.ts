@@ -4,6 +4,7 @@ import { fromMarkdown } from 'mdast-util-from-markdown';
 import { gfm } from 'micromark-extension-gfm';
 import { gfmFromMarkdown } from 'mdast-util-gfm';
 import type { Nodes, Parent, PhrasingContent, Root, RootContent, Table } from 'mdast';
+import type { Construct, Extension, TokenizeContext } from 'micromark-util-types';
 import type { Block, Extraction, ExtractionIssue, Link, ListInfo } from './model.js';
 import { BLOCK_TAGS, extractHtml, HtmlDepthError, MAX_NESTING_DEPTH, opensExcludedSubtree } from './html.js';
 import { parseDocument, Parser } from 'htmlparser2';
@@ -740,11 +741,43 @@ function unshieldTree(tree: Root): void {
   }
 }
 
+// micromark 4 reads a list that starts after an indented code block as if it interrupted a paragraph: its document tokenizer
+// sets `interrupt` whenever the flow construct of the line before is still open, and an indented code block stays open until
+// the first line that is not part of it. A list may interrupt a paragraph only when it starts with 1 and its first item is
+// not empty, so after "    i" the line "2) i" became paragraph text and "-" alone a paragraph too, where CommonMark 0.31.2
+// opens a list (micromark-core-commonmark code-indented.js carries "To do: allow interrupting"). An indented code block is
+// no paragraph and anything may follow it, so this construct takes the place of the list construct, clears `interrupt` when
+// the open flow construct is an indented code block, and hands over to micromark's own list construct for everything else.
+// Found by a differential run against commonmark.js (Codex run K12, 2026-12-04).
+const LIST_START_CODES = [42, 43, 45, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57];
+function coreList(self: TokenizeContext): Construct {
+  const own = self.parser.constructs.document?.[42];
+  for (const c of Array.isArray(own) ? own : own ? [own] : []) if (c.name === 'list' && c !== listAfterIndentedCode) return c;
+  throw new Error('micromark list construct not found');
+}
+function afterIndentedCode(self: TokenizeContext): boolean {
+  for (let i = self.events.length - 1; i >= 0; i--) {
+    const token = self.events[i]![1] as { type: string; _tokenizer?: TokenizeContext };
+    if (token.type === 'chunkFlow') return token._tokenizer?.currentConstruct?.name === 'codeIndented';
+  }
+  return false;
+}
+const listAfterIndentedCode: Construct = {
+  name: 'list',
+  tokenize(effects, ok, nok) {
+    if (this.interrupt && afterIndentedCode(this)) this.interrupt = false;
+    return coreList(this).tokenize.call(this, effects, ok, nok);
+  },
+  continuation: { tokenize(effects, ok, nok) { return coreList(this).continuation!.tokenize.call(this, effects, ok, nok); } },
+  exit(effects) { coreList(this).exit!.call(this, effects); },
+};
+const listAfterIndentedCodeExtension: Extension = { document: Object.fromEntries(LIST_START_CODES.map((c) => [c, listAfterIndentedCode])) };
+
 export function extractMarkdown(source: string, options: MarkdownExtractOptions = {}): Extraction {
   const mode = options.frontMatter ?? 'keep';
   const fm = scanFrontMatter(source, mode);
   const shielded = shieldUnquotedSlashes(fm.text);
-  const tree: Root = fromMarkdown(shielded, { extensions: [gfm()], mdastExtensions: [gfmFromMarkdown()] });
+  const tree: Root = fromMarkdown(shielded, { extensions: [gfm(), listAfterIndentedCodeExtension], mdastExtensions: [gfmFromMarkdown()] });
   if (shielded !== fm.text) unshieldTree(tree);
   const maxDepth = options.maxDepth ?? MAX_NESTING_DEPTH;
   const depth = treeDepth(tree);

@@ -2,6 +2,14 @@
 
 Each section is the change list of one release. The release workflow uses the section of the released version as the GitHub release notes and stops the release when that section is missing.
 
+## 0.2.49 (2026-12-04)
+
+A fix found in a differential run against commonmark.js on 2026-12-04. It comes with tests that fail on 0.2.48, and it changes which inputs pass, as labeled below.
+
+- Behavior change: a list right after an indented code block is now read as a list. The Markdown parser, micromark 4, treated such a list as if it interrupted a paragraph, so a numbered list that started with a number other than 1, or a list whose first item was empty, came out as paragraph text. A page whose Markdown had `    code` and then `2) item` failed with `NUMBER_CHANGED` and `STRUCTURE_CHANGED` against HTML that showed the same list, and two such items gave `BLOCK_MISSING` and `BLOCK_ADDED`. The package now gives micromark its own list construct. That construct clears the interrupt state after an indented code block and leaves everything else to micromark's list construct.
+- Tests: the new ones are in `test/review-1204.test.ts`. All of them fail on 0.2.48, except the cases marked "(control)", which pin behavior that must not change.
+- The README example and the verify command name 0.2.49.
+
 ## 0.2.48 (2026-12-04)
 
 This release changes documentation only. No behavior changed.
