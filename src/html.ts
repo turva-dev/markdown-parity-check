@@ -28,7 +28,9 @@ export class HtmlExtractError extends Error {
   value?: string;
   constructor(message: string, value?: string) {
     super(message);
-    if (value !== undefined) this.value = capValue(value);
+    // Masked before the cut (0.2.50, F33 of the outside review of 2026-12-05): a cut that fell in front of the "=" of a
+    // fragment value left a value that no masking recognizes.
+    if (value !== undefined) this.value = capValue(redactText(value));
   }
 }
 
@@ -264,7 +266,7 @@ function inlineText(ctx: Ctx, node: ChildNode, run: InlineRun): void {
   if (ctx.profile === 'starlight' && node.name === 'iframe') {
     const link = iframeLink(node);
     if (link) {
-      run.links.push({ text: strictNormalize(link.title), rawHref: link.src, resolved: resolveHref(link.src, ctx.base) });
+      run.links.push({ text: strictNormalize(link.title), ...shownField(link.title), rawHref: link.src, resolved: resolveHref(link.src, ctx.base) });
       run.text += link.title;
     }
     return;
@@ -385,7 +387,9 @@ function handleBlock(ctx: Ctx, el: Element): void {
   }
   if (el.name === 'pre') {
     const code = normalizeCode(ctx.profile === 'starlight' ? starlightCode(el) : visibleCode(el.children, ctx.profile));
-    if (code.trim() !== '') pushBlock(ctx, { type: 'code', text: strictNormalize(code), code, links: [] }, el, el);
+    // The shown text goes with a code block too (0.2.50, F29 of the outside review of 2026-12-05): a link around a <pre>
+    // takes the block's text as its own, and that text showed a password after a tab whole.
+    if (code.trim() !== '') pushBlock(ctx, { type: 'code', text: strictNormalize(code), ...shownField(code), code, links: [] }, el, el);
     return;
   }
   if (el.name === 'table') {
@@ -778,7 +782,7 @@ function pickRoot(doc: Document, selector: string | undefined, notes: string[], 
     if (matches.length === 0) throw new HtmlExtractError('Selector matched no element.', selectorValue(selector));
     // The selector is read as an address before it is cut to 120 characters (0.2.47): a cut that fell inside a password
     // left a part of it with no at sign to recognize, and a selector that was written without a scheme showed whole.
-    const shown = capValue(selectorValue(selector));
+    const shown = capValue(redactText(selectorValue(selector)));
     if (matches.length > 1) notes.push(`Selector "${shown}" matched ${matches.length} elements; the first in document order was used.`);
     return { root: matches[0] as Element, strategy: `selector:${shown}`, confidence: 'high' };
   }

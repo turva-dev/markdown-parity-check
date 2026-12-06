@@ -159,7 +159,10 @@ function maskOptionRaw(value: string): string {
     hasHost = false;
   }
   const at = plain.lastIndexOf('@');
-  if (hasHost || at < 0) return maskUrl(value);
+  // A value that holds white space and an '@' takes the '***@' reading even when it parses with a host (0.2.50, F13 of
+  // the outside review of 2026-12-05): "https://example.com/p user:secret@other.example/q" parses, the space becomes
+  // %20 in the path, and maskUrl showed the password of the second address.
+  if ((hasHost && !/\s/.test(plain)) || at < 0) return maskUrl(value);
   const rest = plain.slice(at + 1);
   const stop = rest.search(/[?#]/);
   const tail = stop < 0 ? rest : rest.slice(0, stop) + (rest[stop] === '?' ? '?***' : '');
@@ -374,6 +377,15 @@ function sameFile(a: string, b: string): boolean {
 
 function readFileInput(file: string, base: string | null): SourceInput {
   let body: string;
+  // Only a regular file is read (0.2.50, F14 of the outside review of 2026-12-05): a named pipe or a device blocked the
+  // read on the main thread, before the deadline of --timeout-ms started, so the run never ended.
+  let regular: boolean;
+  try {
+    regular = fs.statSync(file).isFile();
+  } catch (err) {
+    throw new CliError(`Cannot read ${echoValue(file)}: ${errnoText(err)}`);
+  }
+  if (!regular) throw new CliError(`Cannot read ${echoValue(file)}: not a regular file`);
   try {
     body = fs.readFileSync(file, 'utf8');
   } catch (err) {
@@ -381,7 +393,9 @@ function readFileInput(file: string, base: string | null): SourceInput {
   }
   if (body.charCodeAt(0) === 0xfeff) body = body.slice(1);
   // movedUserinfoMask first: maskUrl showed https://CORP\erik:secret@host/dir/ as https://corp/erik:secret@host/dir/ (n6).
-  return { meta: { kind: 'file', file, bytes: Buffer.byteLength(body, 'utf8'), baseUrl: base ? movedUserinfoMask(base) ?? maskUrl(base) : null }, body, base };
+  // maskOptionRaw, as for an argument error (0.2.50, F13): a --base-url that holds a space and a second address showed
+  // its password in the source fields.
+  return { meta: { kind: 'file', file, bytes: Buffer.byteLength(body, 'utf8'), baseUrl: base ? maskOptionRaw(base) : null }, body, base };
 }
 
 export type FetchFn = (url: string, options: FetchOptions) => Promise<FetchResult>;
@@ -417,8 +431,17 @@ function emit(report: Report, args: CliArgs, io: CliIo): void {
   // temporary file only when this call created it: a file that was already there is never deleted.
   const temp = path.join(path.dirname(target), `.${path.basename(target)}.${crypto.randomBytes(8).toString('hex')}.tmp`);
   let created = false;
+  // The new file gets no wider permissions than the file it replaces (0.2.50, F2 of the outside review of 2026-12-05):
+  // a target made 0600 became 0666 less the umask, readable by others, once the report replaced it. A new target gets
+  // the default.
+  let mode = 0o666;
   try {
-    const fd = fs.openSync(temp, 'wx');
+    mode = fs.statSync(target).mode & 0o777;
+  } catch {
+    // No file there yet.
+  }
+  try {
+    const fd = fs.openSync(temp, 'wx', mode);
     created = true;
     try {
       fs.writeFileSync(fd, text, 'utf8');
@@ -547,6 +570,11 @@ if (invokedDirectly) {
     } catch {
       // stderr may be closed as well; the exit code carries the failure.
     }
+  });
+  // A closed stderr does not change the exit code (0.2.50, F15 of the outside review of 2026-12-05): the write error was
+  // an unhandled event, so a run that found no difference or wrote its report exited 1, the code of a difference.
+  process.stderr.on('error', () => {
+    // The exit code carries the result; a message that cannot be shown is dropped.
   });
   main(process.argv.slice(2)).then((code) => {
     if (!outputFailed) process.exitCode = code;

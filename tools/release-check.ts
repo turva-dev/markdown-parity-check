@@ -62,7 +62,7 @@ export const REQUEST_TIMEOUT_MS = 60 * 1000;
 
 export type FetchLike = (
   url: string,
-  init?: { headers?: Record<string, string>; signal?: AbortSignal },
+  init?: { headers?: Record<string, string>; redirect?: 'error'; signal?: AbortSignal },
 ) => Promise<{ status: number; arrayBuffer(): Promise<ArrayBuffer>; text(): Promise<string>; headers?: { get(name: string): string | null } }>;
 
 /** Throws when the response announces more than `limit` bytes. A response with no length header is checked after the read. */
@@ -185,7 +185,10 @@ export async function fetchRegistryVersion(registry: string, name: string, versi
   const url = `${base}/${encodedName}/${encodeURIComponent(version)}`;
   let res: Awaited<ReturnType<FetchLike>>;
   try {
-    res = await fetchFn(url, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+    // No redirect is followed and no compressed body is accepted (F60 and F62 of the outside review of 2026-12-05): a
+    // redirect could take the request to another host after the host check, and a compressed body grew in memory before
+    // the length check read it.
+    res = await fetchFn(url, { headers: { accept: 'application/json', 'accept-encoding': 'identity' }, redirect: 'error', signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
   } catch (err) {
     throw new ReleaseCheckError(`Registry request failed for ${url}: ${(err as Error).message}`);
   }
@@ -228,7 +231,7 @@ export async function fetchRegistryVersion(registry: string, name: string, versi
 export async function downloadVerified(dist: RegistryVersion, fetchFn: FetchLike): Promise<Buffer> {
   let res: Awaited<ReturnType<FetchLike>>;
   try {
-    res = await fetchFn(dist.tarball, { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+    res = await fetchFn(dist.tarball, { headers: { 'accept-encoding': 'identity' }, redirect: 'error', signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
   } catch (err) {
     throw new ReleaseCheckError(`Tarball download failed for ${dist.tarball}: ${(err as Error).message}`);
   }

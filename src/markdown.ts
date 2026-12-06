@@ -60,6 +60,10 @@ interface Ctx {
   issues: ExtractionIssue[];
   /** Link reference definitions by normalized identifier (first definition wins, per CommonMark). */
   definitions: Map<string, { url: string; title: string | null }>;
+  /** The resolved target of each definition target, made once and shared by every reference to it (0.2.50, F7 of the
+   * outside review of 2026-12-05: every reference made a copy of its own, and one long target referenced thousands of
+   * times took gigabytes). */
+  resolvedTargets?: Map<string, string | null>;
   /** Nesting level of the list being read, 0 at the top. */
   listDepth: number;
   /** The caller's nesting limit, handed on to every raw HTML block (the synthetic body wrapper is not counted). */
@@ -280,7 +284,13 @@ function inline(ctx: Ctx, node: PhrasingContent | Nodes, run: InlineRun): void {
       inlineChildren(ctx, node.children, inner, node.position?.start.line);
       const def = ctx.definitions.get(node.identifier);
       if (def) {
-        run.links.push({ text: strictNormalize(inner.text), ...shownField(inner.text), rawHref: def.url, resolved: resolveHref(def.url, ctx.base) });
+        ctx.resolvedTargets ??= new Map();
+        let resolved = ctx.resolvedTargets.get(def.url);
+        if (resolved === undefined) {
+          resolved = resolveHref(def.url, ctx.base);
+          ctx.resolvedTargets.set(def.url, resolved);
+        }
+        run.links.push({ text: strictNormalize(inner.text), ...shownField(inner.text), rawHref: def.url, resolved });
         run.links.push(...inner.links);
         run.text += inner.text;
       } else {
@@ -400,7 +410,9 @@ function handle(ctx: Ctx, node: RootContent, listItem?: ListInfo): void {
     case 'code': {
       if (hiddenWrapped(ctx)) return;
       const code = normalizeCode(node.value);
-      if (code.trim() !== '') push(ctx, { type: 'code', text: strictNormalize(code), code, links: [], ...(listItem ? { list: listItem } : {}) }, node);
+      // The shown text goes with a code block too (0.2.50, F37 of the outside review of 2026-12-05): an open <a> before
+      // the block takes its text as the link text, and that text showed a password after a line break whole.
+      if (code.trim() !== '') push(ctx, { type: 'code', text: strictNormalize(code), ...shownField(code), code, links: [], ...(listItem ? { list: listItem } : {}) }, node);
       return;
     }
     case 'table':
@@ -476,7 +488,10 @@ function handleRawHtml(ctx: Ctx, value: string, line: number | undefined, listIt
   // Text check for the fallback warning, taken from the parsed DOM rather than from regex stripping:
   // comments are not text, and script, style, template and noscript are page machinery on both sides,
   // so their content does not count as skipped text. Hidden elements are left out, as in the extraction.
-  const textOnly = visibleText(fragment);
+  // Raw, not normalized (0.2.50, F40 of the outside review of 2026-12-05): the excerpt masks the text before its white
+  // space collapses, and a password after a tab in a raw block showed whole when the text came here normalized.
+  const rawText = visibleText(fragment);
+  const textOnly = strictNormalize(rawText);
   let parsed: Extraction | null = null;
   try {
     parsed = extractHtml(`<body>${fragment}</body>`, { selector: 'body', baseUrl: ctx.base, maxDepth: ctx.maxDepth + 1 });
@@ -520,9 +535,9 @@ function handleRawHtml(ctx: Ctx, value: string, line: number | undefined, listIt
       const absolute = line !== undefined && i.line !== undefined ? line + i.line - 1 : line;
       ctx.issues.push({ ...i, line: absolute });
     }
-    ctx.issues.push({ code: 'MARKDOWN_RAW_HTML_PARSED', severity: 'info', message: `A raw HTML block in the Markdown was parsed as HTML (${blocks.length} block(s)); Markdown readers that do not render HTML will not see it.`, line, excerpt: excerpt(textOnly) });
+    ctx.issues.push({ code: 'MARKDOWN_RAW_HTML_PARSED', severity: 'info', message: `A raw HTML block in the Markdown was parsed as HTML (${blocks.length} block(s)); Markdown readers that do not render HTML will not see it.`, line, excerpt: excerpt(rawText) });
   } else if (textOnly !== '') {
-    ctx.issues.push({ code: 'MARKDOWN_RAW_HTML_SKIPPED', severity: 'warning', message: 'A raw HTML block in the Markdown carries text that could not be parsed into blocks; it was not compared.', line, excerpt: excerpt(textOnly) });
+    ctx.issues.push({ code: 'MARKDOWN_RAW_HTML_SKIPPED', severity: 'warning', message: 'A raw HTML block in the Markdown carries text that could not be parsed into blocks; it was not compared.', line, excerpt: excerpt(rawText) });
   }
 }
 
@@ -584,7 +599,7 @@ function openWrappers(fragment: string): Wrapper[] {
   return stack;
 }
 
-/** Strictly normalized text of an HTML fragment as a parser sees it: text nodes only, comments and
+/** The text of an HTML fragment as a parser sees it, its text nodes joined with a space and not normalized: comments and
  * machinery elements excluded. */
 function visibleText(fragment: string): string {
   const parts: string[] = [];
@@ -601,7 +616,7 @@ function visibleText(fragment: string): string {
     }
   };
   walk(parseDocument(fragment).children);
-  return strictNormalize(parts.join(' '));
+  return parts.join(' ');
 }
 
 const YAML_LINE = /^(?:[A-Za-z0-9_.-]+\s*:(?:\s|$)|\s+\S|-\s|#)/;
@@ -783,7 +798,10 @@ export function extractMarkdown(source: string, options: MarkdownExtractOptions 
   const depth = treeDepth(tree);
   if (depth > maxDepth) throw new MarkdownExtractError(`Markdown nesting depth ${depth} exceeds the limit of ${maxDepth} levels; the comparison was not run.`);
   const ctx: Ctx = { base: options.baseUrl ?? null, source: fm.text, blocks: [], notes: [], issues: [], definitions: collectDefinitions(tree), listDepth: 0, maxDepth, wrappers: [], wrapperWork: 0 };
-  const fmExcerpt = () => excerpt(fm.body.replace(/\s+/g, ' '));
+  // The body goes to excerpt as it is (0.2.50, F5 of the outside review of 2026-12-05): collapsing its white space first
+  // turned a tab or a line break after the colon of "https://user:<tab>secret@host/p" into a plain space, which the
+  // masking reads as prose. excerpt collapses the white space after it has masked the raw text.
+  const fmExcerpt = () => excerpt(fm.body);
   if (mode === 'strip' && fm.skippedLines > 0) {
     ctx.notes.push(`Front matter (${fm.skippedLines} lines) was stripped as requested (--front-matter strip).`);
     ctx.issues.push({ code: 'MARKDOWN_FRONT_MATTER_STRIPPED', severity: 'info', message: `Lines 1-${fm.skippedLines} were stripped as front matter (--front-matter strip) and not compared.`, line: 1, excerpt: fmExcerpt() });

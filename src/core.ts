@@ -12,6 +12,9 @@ export { AlignmentLimitError, DEFAULT_LIMITS, MAX_ALIGNMENT_PAIRS, MAX_SIMILARIT
 export type { AlignmentLimits } from './align.js';
 export type { Coverage } from './compare.js';
 export type { Finding, FindingSide, Severity, Direction } from './model.js';
-export { maskUrl, maskHref, redactText } from './normalize.js';
+// The library's maskHref is maskUrl (0.2.50, F52 of the outside review of 2026-12-05): the internal maskHref reads only
+// what the URL parser reads, and a caller that passed it https:/user:secret@host/x or user:secret@host.example/p got
+// the password back. maskUrl adds the readings of a moved and a scheme-less user information, for relative hrefs too.
+export { maskUrl, maskUrl as maskHref, redactText } from './normalize.js';
 export { ipVersion, isPublicAddress, isPublicIPv4, isPublicIPv6, assertPublicHost, assertPublicResolved, BlockedAddressError } from './netguard.js';
 export { TOOL_NAME, TOOL_VERSION } from './version.js';

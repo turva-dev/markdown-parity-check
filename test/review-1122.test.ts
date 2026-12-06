@@ -64,8 +64,10 @@ describe('P3-1: user information that the parser moves into the path is not show
       assert.equal(leaked(out), null, out);
       const f = changed(r);
       assert.ok(f, 'a target change is reported');
-      // The finding holds the scheme and "//***"; the report boundary (redactText) writes it as "https://***/".
-      assert.match(String(f.after), /^https?:\/\/\*\*\*$/);
+      // The finding holds the scheme and "//***", which the masking writes as "https://***/". Since 0.2.50 run masks the
+      // findings of the object it returns, so the object holds the form the report shows (F4 and F59 of the outside
+      // review of 2026-12-05).
+      assert.match(String(f.after), /^https?:\/\/\*\*\*\/$/);
       assert.ok(out.includes('https://***/') || out.includes('http://***/'), out);
     });
     it(`the HTML target ${JSON.stringify(target)} shows only its scheme in both formats`, () => {

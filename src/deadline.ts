@@ -11,6 +11,7 @@
 import { Worker } from 'node:worker_threads';
 import { RunError, type Report, type RunOptions, type SourceInput } from './run.js';
 import type { WorkerInput, WorkerMessage } from './run-worker.js';
+import { adoptMaskedFindings } from './report.js';
 
 /** How long the worker may take to load before the run is given up. Not tied to --timeout-ms. */
 const START_LIMIT_MS = 30_000;
@@ -45,7 +46,12 @@ export function runWithDeadline(html: SourceInput, markdown: SourceInput, option
       }
       const out = msg;
       finish(() => {
-        if (out.ok) resolve(out.report);
+        if (out.ok) {
+          // run masked the findings in the worker; the structured clone is a new array that the report masking would
+          // mask a second time (report.ts, adoptMaskedFindings).
+          if (out.report && Array.isArray(out.report.findings)) adoptMaskedFindings(out.report.findings);
+          resolve(out.report);
+        }
         else if (out.runError) reject(new RunError(out.message, out.value));
         else {
           const e = new Error(out.message);

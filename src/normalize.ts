@@ -121,10 +121,32 @@ export function extractNumbers(text: string): string[] {
   return out;
 }
 
-/** Report excerpt: URLs inside the text are masked BEFORE truncation, so a cut query value cannot leak. */
+/** Report excerpt: URLs inside the text are masked BEFORE truncation, so a cut query value cannot leak. The text goes
+ * through displayText, so it is masked before its white space is collapsed as well as after. */
 export function excerpt(text: string, max = 80): string {
-  const t = redactText(strictNormalize(dropAuthorityControls(text)));
-  return t.length <= max ? t : t.slice(0, max - 1) + '\u2026';
+  return cutText(displayText(text), max);
+}
+
+/** The text cut to max characters with an ellipsis. A cut never splits a surrogate pair: a lone high surrogate showed
+ * as a replacement character in the text report (L50 of the outside review of 2026-12-05). */
+function cutText(t: string, max: number): string {
+  if (t.length <= max) return t;
+  let end = max - 1;
+  const last = t.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end--;
+  return t.slice(0, end) + '\u2026';
+}
+
+/**
+ * The display cleanup of a raw text that a report shows: the white space inside a credential is removed from the raw
+ * text by dropAuthorityControls, then the text is normalized, then masked. Every excerpt goes through it before it is
+ * cut. A text built for display from a raw text must reach it raw, or keep a shown text made by shownNormalize: a
+ * tab, a line break, U+2028 or U+2029 after the colon of "https://user:<tab>secret@host/p" that strictNormalize has
+ * already turned into a plain space reads as prose, and the password reached a report (findings F5, F29, F37, F40 and
+ * F44 of the outside review of 2026-12-05). Display only.
+ */
+export function displayText(raw: string): string {
+  return redactText(strictNormalize(dropAuthorityControls(raw)));
 }
 
 // URL-like runs inside free text: absolute URLs, www. hosts, and root-relative paths that carry a query
@@ -408,20 +430,76 @@ function rewriteBareHost(url: string, rewrite: (url: string) => string): string 
 function rewriteUrlRuns(text: string, rewrite: (url: string) => string): string {
   let out = '';
   let done = 0;
+  // The end of the token the loop is in: a token that holds many URLs is measured once, not once per URL.
+  let tokenStop = -1;
+  // The run where the loop resumes after a split at "(" (F56 below). The token passes of redactText read only whole
+  // white-space tokens, so they never saw the address that opens there, and a moved user information such as
+  // x:https:\u:secret@host/?a=b kept its password (0.2.50, fuzz of 2026-12-06). That address is read for one first.
+  let splitAt = -1;
   const runs = new RegExp(RUN.source, RUN.flags);
   for (let run = runs.exec(text); run !== null; run = runs.exec(text)) {
     const s = run.index;
     const e = s + run[0].length;
     const p = urlStart(text, s, e);
     if (p < 0) continue;
-    const t = tokenEnd(text, e);
-    const end = urlEnd(text, p, t);
+    if (s >= tokenStop) tokenStop = tokenEnd(text, e);
+    const t = tokenStop;
+    // A URL whose first run holds no query and no fragment ends where the next URL of the token starts (0.2.50, F56 of the
+    // outside review of 2026-12-05): "example.com/a(https://site.example/cb#secret)" was one URL that the rule for a bare host
+    // read, and the address inside the parenthesis was never read as an address of its own. With a query or a fragment in the
+    // first run the rest of the token stays part of its value, as before. The look-ahead reads each later run of the
+    // token once, and the loop resumes at the run where it stopped, so the scan stays linear.
+    let cut = t;
+    let resumeAt = t;
+    if (!/[?#]/.test(text.slice(p, e))) {
+      const look = new RegExp(RUN.source, RUN.flags);
+      look.lastIndex = e;
+      for (let r = look.exec(text); r !== null && r.index < t; r = look.exec(text)) {
+        // Only an address that opens right after a "(" counts: the rest of a token is otherwise part of the value in front of it.
+        const p2 = r.index > 0 && text.charCodeAt(r.index - 1) === 0x28 ? urlStart(text, r.index, r.index + r[0].length) : -1;
+        if (p2 >= 0) {
+          cut = p2;
+          resumeAt = r.index;
+          break;
+        }
+      }
+    }
+    const end = urlEnd(text, p, cut);
     const url = text.slice(p, end);
-    out += text.slice(done, p) + (isBareHostMatch(text, s, e, p) ? rewriteBareHost(url, rewrite) : rewrite(url)) + text.slice(end, t);
-    done = t;
-    runs.lastIndex = t;
+    const moved = s === splitAt ? movedUserinfoMask(url) : null;
+    let shown = moved ?? (isBareHostMatch(text, s, e, p) ? rewriteBareHost(url, rewrite) : rewrite(url));
+    if (moved === null && s === splitAt) {
+      // 0.2.49 read the address after the "(" as part of the path in front of it. The URL parser turns a backslash
+      // there into a slash, so s:\\name@?a=b came out as s://name@?a=***, which the last pass of redactText masks.
+      // That reading is kept when it hides more after that pass, so the split never shows what one URL hid (fuzz of
+      // 2026-12-06: http://e/(s:\\name@?a=b and http://e/(DOMAIN\xhttps:\/u:secret@host/a?a=b).
+      const asPath = pathReading(url, rewrite);
+      if (asPath !== null && maskCount(maskAuthorityUserinfo(asPath, true)) > maskCount(maskAuthorityUserinfo(shown, true))) shown = asPath;
+    }
+    out += text.slice(done, p) + shown + text.slice(end, cut);
+    done = cut;
+    splitAt = cut < t ? resumeAt : -1;
+    runs.lastIndex = resumeAt;
   }
   return out + text.slice(done);
+}
+
+
+// The prefix under which pathReading reads an address as the path of another URL.
+const PATH_READING_PREFIX = 'http://h.invalid/(';
+
+/** The rewrite of url read as the path after a "(" of an http URL, as 0.2.49 read a second address in one token, or
+ * null when the rewrite does not keep the prefix as written. */
+function pathReading(url: string, rewrite: (url: string) => string): string | null {
+  const r = rewrite(PATH_READING_PREFIX + url);
+  return r.startsWith(PATH_READING_PREFIX) ? r.slice(PATH_READING_PREFIX.length) : null;
+}
+
+/** How many masks (***) a piece of text holds. */
+function maskCount(s: string): number {
+  let n = 0;
+  for (let i = s.indexOf('***'); i >= 0; i = s.indexOf('***', i + 3)) n++;
+  return n;
 }
 
 // How far insideHiddenUrlPart reads the token around a position. A longer token counts as hidden.
@@ -515,7 +593,10 @@ export function maskParenUserinfo(text: string): string {
   let out = '';
   let pos = 0;
   for (let m = nextParenUserinfo(text, pos); m !== null; m = nextParenUserinfo(text, pos)) {
-    out += text.slice(pos, m.start) + `${m.scheme}://***@`;
+    // A secret that ends at white space instead of an "@" may go on after it ("https://(user):pass secret@host"): the colon
+    // stays, so the rule for an authority that holds white space after its colon reads the rest (0.2.50, F51).
+    const noAt = m.end === m.secretEnd && m.end < text.length && /\s/u.test(text.charAt(m.end));
+    out += text.slice(pos, m.start) + (noAt ? `${m.scheme}://***:***` : `${m.scheme}://***@`);
     pos = m.end;
   }
   return out + text.slice(pos);
@@ -578,7 +659,8 @@ export function insideHiddenUrlPart(text: string, at: number): boolean {
     if (/[?#]/.test(before)) return true;
     // Still inside the authority: what came before the position is user information. A special scheme has an
     // authority behind any number of separators, none included.
-    return /^(?:(?:https?|ftp|wss?|file):[\/\\]*|(?:[a-z][a-z0-9+.-]*:)?[\/\\]{2})[^\/\\?#]*$/i.test(before);
+    if (/^(?:(?:https?|ftp|wss?|file):[\/\\]*|(?:[a-z][a-z0-9+.-]*:)?[\/\\]{2})[^\/\\?#]*$/i.test(before)) return true;
+    // Not in this URL's authority: a later URL of the same token may be (0.2.50, F56), as rewriteUrlRuns reads it.
   }
   return false;
 }
@@ -671,13 +753,16 @@ export function findUserinfoSpans(text: string, whiteSpaceInside = false): Useri
     let firstColon = -1;
     let lastColon = -1;
     let seenSpace = false;
+    let bracketOpen = false;
     for (let e = from; e < text.length; e++) {
       const c = text.charCodeAt(e);
       if (c === 0x2f || c === 0x5c || c === 0x3f || c === 0x23) break;
+      if (c === 0x5b) bracketOpen = true;
       if (whiteSpaceInside && !seenSpace && isSpaceCode(c)) {
         seenSpace = true;
         // A port or the end of a bracketed host before the first white space: what follows is text, not user information.
-        if ((lastColon >= 0 && isPortText(text, lastColon + 1, e)) || text.charCodeAt(e - 1) === 0x5d) break;
+        // A "]" ends a host only when a "[" opened one (0.2.50, F47): "https://user:pass] secret@host" has no bracketed host.
+        if ((lastColon >= 0 && isPortText(text, lastColon + 1, e)) || (bracketOpen && text.charCodeAt(e - 1) === 0x5d)) break;
       }
       if (isSpaceCode(c) && !(whiteSpaceInside && (c === 0x09 || c === 0x0a || c === 0x0d))) {
         if (!whiteSpaceInside) break;
@@ -728,8 +813,33 @@ function indexOfBareSlashes(text: string, from: number, limit: number): number {
  * It is for display only. The comparison keys come from strictNormalize alone, as in 0.2.38, because removing the
  * white space there made two texts that differ only in the kind of white space compare unequal, and the reverse. */
 export function shownNormalize(raw: string): string | undefined {
-  const dropped = dropAuthorityControls(raw);
+  const dropped = dropColonTabs(dropAuthorityControls(raw));
   return dropped === raw ? undefined : strictNormalize(dropped);
+}
+
+const COLON_TAB = new RegExp(':(?:' + CONTROL_CHARS.source + ')*\\t', 'u');
+const COLON_TAB_ALL = new RegExp(COLON_TAB.source, 'gu');
+// The token of maskMovedUserinfoTokens on a text that still holds its control characters: a tab after a colon and
+// such characters does not end it.
+const COLON_TAB_TOKEN = new RegExp('(?:[^\\s<>"]|(?<=:(?:' + CONTROL_CHARS.source + ')*)\\t)+', 'gu');
+
+/**
+ * Removes the tab after a colon from a token that the report masking reads as hiding user information (0.2.50, F54 of the
+ * outside review of 2026-12-05). The URL parser drops that tab, so ":\tsecret@host.example/p" and "user:\tsecret@host.example/p"
+ * hide a secret, but the collapse of white space turned the tab into the plain space of prose before the masking read the
+ * block text, and the excerpt showed the secret. Only a token that movedUserinfoMask reads as credential-shaped or that
+ * findBareUserinfoSpans finds is changed, so "Note:\tjane@example.com" is shown as it was. Display only.
+ */
+function dropColonTabs(text: string): string {
+  if (!text.includes('@') || !COLON_TAB.test(text)) return text;
+  return text.replace(COLON_TAB_TOKEN, (token) => {
+    if (!token.includes('@') || !COLON_TAB.test(token)) return token;
+    const plain = stripControlChars(token);
+    const [lead, end] = tokenCore(plain);
+    const core = plain.slice(lead, end);
+    const hides = (movedUserinfoMask(core) !== null && credentialShaped(core)) || findBareUserinfoSpans(plain).length > 0;
+    return hides ? token.replace(COLON_TAB_ALL, ':') : token;
+  });
 }
 
 /** shownNormalize as an object to spread into a block or a link: {} or { shown }. */
@@ -738,7 +848,9 @@ export function shownField(raw: string): { shown?: string } {
   return s === undefined ? {} : { shown: s };
 }
 
-const CONTROL_WHITE_SPACE = /[\t\n\v\f\r]/;
+// U+2028 and U+2029 count with them (0.2.50, F44 of the outside review of 2026-12-05): they ended the authority here, and
+// the report masking removes them, so the tab in front of one became the plain space of prose.
+const CONTROL_WHITE_SPACE = /[\t\n\v\f\r\u2028\u2029]/;
 
 /**
  * Removes a tab, a vertical tab, a form feed, a line feed or a carriage return from the user information of a
@@ -775,9 +887,15 @@ export function dropAuthorityControls(text: string): string {
     }
     if (!hasLetter) continue;
     let lastAt = -1;
+    // The indentation after a line break belongs to the break (0.2.50, F5 of the outside review of 2026-12-05): a front
+    // matter value continued on an indented line, "url: https://user:" and then "  secret@host/p", showed the password.
+    let afterBreak = false;
     for (let e = from; e < text.length; e++) {
       const c = text.charCodeAt(e);
       if (c === 0x2f || c === 0x5c || c === 0x3f || c === 0x23) break;
+      if (isLineBreakCode(c)) afterBreak = true;
+      else if (afterBreak && c === 0x20) continue;
+      else afterBreak = false;
       if (isSpaceCode(c) && !isControlWhiteSpace(c)) break;
       if (c === 0x40) lastAt = e;
     }
@@ -790,7 +908,7 @@ export function dropAuthorityControls(text: string): string {
       const c = text.charCodeAt(e);
       if (isControlWhiteSpace(c)) {
         if (firstControl < 0) firstControl = e;
-        if (c === 0x0a || c === 0x0d) lineBreak = true;
+        if (isLineBreakCode(c)) lineBreak = true;
       } else if (c === 0x3a) {
         if (firstControl < 0) lastColon = e;
         const next = text.charCodeAt(e + 1);
@@ -801,16 +919,17 @@ export function dropAuthorityControls(text: string): string {
     // Without a scheme the reference counts only with a colon in front of the "@": "//name@host" holds no secret.
     if (bare >= 0 && !colonRule) continue;
     if (lastColon >= 0 && isPortText(text, lastColon + 1, firstControl)) continue;
-    if (firstControl > from && text.charCodeAt(firstControl - 1) === 0x5d) continue;
+    if (firstControl > from && text.charCodeAt(firstControl - 1) === 0x5d && text.slice(from, firstControl).includes('[')) continue;
     if (!colonRule && lineBreak) continue;
-    out += text.slice(pos, from) + text.slice(from, lastAt).replace(/[\t\n\v\f\r]/g, '');
+    out += text.slice(pos, from) + text.slice(from, lastAt).replace(/[\n\r\u2028\u2029][ \t]*|[\t\v\f]/g, '');
     pos = lastAt;
     from = lastAt + 1;
   }
   return pos === 0 ? text : out + text.slice(pos);
 }
 
-const isControlWhiteSpace = (c: number) => c === 0x09 || c === 0x0a || c === 0x0b || c === 0x0c || c === 0x0d;
+const isControlWhiteSpace = (c: number) => c === 0x09 || c === 0x0a || c === 0x0b || c === 0x0c || c === 0x0d || c === 0x2028 || c === 0x2029;
+const isLineBreakCode = (c: number) => c === 0x0a || c === 0x0d || c === 0x2028 || c === 0x2029;
 
 /** The user information of a source text, computed once for the positions of its links. The characters that
  * stripControlChars removes are read as a tab, which keeps every position and does not end an authority. */
@@ -883,12 +1002,17 @@ function isBareHostText(t: string, from: number, to: number): boolean {
  * A failed candidate is scanned to its own delimiter and a found one to its "@", so the scan stays linear. The result
  * is a display aid and is never part of a comparison key.
  */
+const BARE_RUN = /[^\s<>]+/gu;
+
 export function findBareUserinfoSpans(source: string): UserinfoSpan[] {
   const spans: UserinfoSpan[] = [];
   // A tab right after the colon belongs to the user information, as it does after "://" (the other white space ends
   // the run). The tab is read as a letter, which keeps every position, so the spans index the source text.
   const text = source.includes(':\t') ? source.replace(/:\t/g, ':a') : source;
-  const runs = new RegExp(RUN.source, RUN.flags);
+  // Tokens end at white space and at < and > only (0.2.50, F46 of the outside review of 2026-12-05): a quote or a parenthesis
+  // inside the user information, as in user:Super'secret@host.example/p, is part of the password and not the end of the
+  // run. The shared RUN, which ends at the quotes and the parentheses, stays as it is for urlStart.
+  const runs = new RegExp(BARE_RUN.source, BARE_RUN.flags);
   for (let run = runs.exec(text); run !== null; run = runs.exec(text)) {
     const s = run.index;
     const e = s + run[0].length;
@@ -952,10 +1076,35 @@ export function maskBareUserinfo(text: string): string {
   return out + text.slice(pos);
 }
 
-/** The spans of findBareUserinfoSpans for a source text, with the characters that stripControlChars removes read as
- * a letter, which keeps every position and does not end a run or a label. */
+/** The text without the characters stripControlChars removes, with for each position of it the position in the source
+ * text (and one more entry, the length of the source), or null when the text holds none. A report shows the text
+ * without them, so the spans of a link must be read on that text: a control character read as a letter, as
+ * up to 0.2.49, broke a host name or a port (0.2.50, F43 and F54 of the outside review of 2026-12-05). */
+function withoutControlChars(text: string): { plain: string; map: number[] } | null {
+  const re = new RegExp(CONTROL_CHARS.source, CONTROL_CHARS.flags);
+  let m = re.exec(text);
+  if (m === null) return null;
+  const map: number[] = [];
+  let plain = '';
+  let pos = 0;
+  for (; m !== null; m = re.exec(text)) {
+    for (let i = pos; i < m.index; i++) map.push(i);
+    plain += text.slice(pos, m.index);
+    pos = m.index + m[0].length;
+  }
+  for (let i = pos; i < text.length; i++) map.push(i);
+  plain += text.slice(pos);
+  map.push(text.length);
+  return { plain, map };
+}
+
+/** The spans of findBareUserinfoSpans for a source text, read on the text without the characters that
+ * stripControlChars removes, with every position given in the source text. */
 export function bareUserinfoSpansOf(text: string): UserinfoSpan[] {
-  return findBareUserinfoSpans(text.replace(CONTROL_CHARS, (m) => 'a'.repeat(m.length)));
+  const w = withoutControlChars(text);
+  if (w === null) return findBareUserinfoSpans(text);
+  // The start also takes in the control characters in front of the label, as they stood in the source text.
+  return findBareUserinfoSpans(w.plain).map((s) => ({ start: s.start === 0 ? 0 : w.map[s.start - 1]! + 1, from: w.map[s.from]!, at: w.map[s.at]! }));
 }
 
 /** Masks user information, query values and fragments of every URL-like run in a piece of report text.
@@ -969,7 +1118,11 @@ export function redactText(text: string): string {
   // that read as a whole URL.
   // maskMovedUserinfoTokens runs before the run-based masking, which rewrites an address and so would reformat
   // https://CORP\erik:secret@host/x into https://corp/erik:secret@host/x before any rule could read what was written.
-  return stripControlChars(rewriteUrlRuns(maskBareUserinfo(maskAuthorityUserinfo(maskMovedUserinfoTokens(maskParenUserinfo(stripControlChars(text))), true)), maskHref));
+  // maskAuthorityUserinfo runs once more after the run-based masking (0.2.50, fuzz of 2026-12-06). The URL parser
+  // turns a backslash into a slash, so a run such as http://e/(s:\\name@?a=b comes out as http://e/(s://name@?a=***,
+  // a user information behind "//" that the first pass could not see. Up to 0.2.49 the report masked findings a
+  // second time and that pass hid it; findings are masked once now (report.ts, redactFindings).
+  return stripControlChars(maskAuthorityUserinfo(rewriteUrlRuns(maskBareUserinfo(maskAuthorityUserinfo(maskMovedUserinfoTokens(maskParenUserinfo(stripControlChars(text))), true)), maskHref), true));
 }
 
 /**
@@ -999,7 +1152,7 @@ export function maskMovedUserinfoTokens(text: string): string {
     // Left to those rules only when one of them ends at the last "@" of the token, so that it masks as far as this one
     // would; https://erik@corp:secret#x@host/ has a span that ends at its first "@" and is masked here.
     const lastAt = offset + token.lastIndexOf('@');
-    if (spanEndsAt(own, lastAt) || spanEndsAt(bare, lastAt)) return token;
+    if (spanEndsAt(own, lastAt, offset + lead, core) || spanEndsAt(bare, lastAt, offset + lead, core)) return token;
     // The word in front of the colon keeps the case it was written in: only the link-target reading lower-cases it.
     const word = /^[a-z][a-z0-9+.-]*/i.exec(core);
     const shownCased = word !== null && shown.startsWith(word[0].toLowerCase() + ':') ? word[0] + shown.slice(word[0].length) : shown;
@@ -1017,8 +1170,12 @@ function credentialShaped(core: string): boolean {
   return between.includes(':') || (core.length > 1 && /[#?\\]/.test(between));
 }
 
-/** Whether one of the sorted, disjoint spans ends at the "@" at position at. */
-function spanEndsAt(spans: UserinfoSpan[], at: number): boolean {
+/** Whether one of the sorted, disjoint spans ends at the "@" at position at and also covers what stands in front of its
+ * start (0.2.50, F50 of the outside review of 2026-12-05). A span that starts after the first character of the token
+ * core, such as the "a:b@host.example/p" that a bare user information finds in "https://user:secret?a:b@host.example/p",
+ * masks less than the token reading does, so it licenses skipping that reading only when the text in front of it, from
+ * coreStart on, holds no colon, "?", "#" or backslash that could hide a secret ("redirect_uri=" in front of a URL does not). */
+function spanEndsAt(spans: UserinfoSpan[], at: number, coreStart: number, core: string): boolean {
   let lo = 0;
   let hi = spans.length - 1;
   while (lo < hi) {
@@ -1026,7 +1183,9 @@ function spanEndsAt(spans: UserinfoSpan[], at: number): boolean {
     if (spans[mid]!.at < at) lo = mid + 1;
     else hi = mid;
   }
-  return spans[lo]?.at === at;
+  const span = spans[lo];
+  if (span === undefined || span.at !== at) return false;
+  return span.start <= coreStart || !/[:?#\\]/.test(core.slice(0, span.start - coreStart));
 }
 
 /** The part of a token that maskMovedUserinfoTokens reads: [first, end) without the opening brackets and quotes and
@@ -1042,11 +1201,15 @@ function tokenCore(token: string): [number, number] {
 /** The tokens of a source text that maskMovedUserinfoTokens would replace, as spans whose `from` is the first character
  * and `at` the last one, for the position test of insideUserinfoSpan: a link that a Markdown parser reads out of such
  * a token, such as the e-mail address in ":secret@host.example/x", is shown masked. The characters that
- * stripControlChars removes are read as a letter, which keeps every position. */
+ * stripControlChars removes are left out, as the report shows the text, and every position is given in the source text. */
 export function movedUserinfoSpansOf(text: string): UserinfoSpan[] {
   const spans: UserinfoSpan[] = [];
   if (!text.includes('@')) return spans;
-  const plain = text.replace(CONTROL_CHARS, (m) => 'a'.repeat(m.length));
+  const w = withoutControlChars(text);
+  const plain = w === null ? text : w.plain;
+  const at = (i: number) => (w === null ? i : w.map[i]!);
+  // A token starts where the control characters in front of it start, as they stood in the source text.
+  const first = (i: number) => (w === null || i === 0 ? i : w.map[i - 1]! + 1);
   // The same token as maskMovedUserinfoTokens reads: a tab right after a colon does not end it (0.2.47).
   const tokens = /(?:[^\s<>"]|(?<=:)\t)+/gu;
   for (let t = tokens.exec(plain); t !== null; t = tokens.exec(plain)) {
@@ -1054,7 +1217,7 @@ export function movedUserinfoSpansOf(text: string): UserinfoSpan[] {
     if (!token.includes('@')) continue;
     const [lead, end] = tokenCore(token);
     if (movedUserinfoMask(token.slice(lead, end)) === null) continue;
-    spans.push({ start: t.index + lead, from: t.index + lead, at: t.index + end - 1 });
+    spans.push({ start: first(t.index + lead), from: first(t.index + lead), at: at(t.index + end - 1) });
   }
   return spans;
 }
@@ -1072,7 +1235,10 @@ export function hideUrlSecrets(text: string): string {
   // The forms that redactText masks with the reading of a link target, and the scheme-less name:secret@host, are taken
   // out too (0.2.43, QA-2 D1): a password of digits only inside them would otherwise be read as a number and reach
   // NUMBER_CHANGED. White space inside the user information stays out of this reading, as above.
-  return rewriteUrlRuns(maskBareUserinfo(maskAuthorityUserinfo(maskMovedUserinfoTokens(maskParenUserinfo(text)), true)), withoutUrlSecrets);
+  // The control characters go first, as in redactText (0.2.50, F19 of the outside review of 2026-12-05): U+2028, U+2029
+  // or a vertical tab in front of a numeric password or query value ended the URL run, and the number reached the
+  // message of NUMBER_CHANGED. The result is display only, so removing them moves no comparison.
+  return rewriteUrlRuns(maskBareUserinfo(maskAuthorityUserinfo(maskMovedUserinfoTokens(maskParenUserinfo(stripControlChars(text))), true)), withoutUrlSecrets);
 }
 
 /**
@@ -1133,14 +1299,22 @@ export function resolveHref(rawHref: string, base: string | null): string | null
 }
 
 /** Masks query values, drops the fragment and removes user information for display in reports and logs.
- * Never returns the raw query or the credentials of an unparseable input either. */
+ * Never returns the raw query or the credentials of an unparseable input either. Since 0.2.50 (F52 of the outside review
+ * of 2026-12-05) it also reads the shapes that maskHref cannot see, as a report does for a link target: the name:secret@host
+ * form of maskBareUserinfo, and the written forms of movedUserinfoMask, such as https://user:secret#x@host/p,
+ * https://CORP\erik:secret@host/p and file:///user:secret@host/p, which are shown as that function shows them. An address
+ * that maskHref has already masked by hand, with a visible ***@, keeps that output. */
 export function maskUrl(url: string): string {
-  return maskHref(url);
+  const plain = maskBareUserinfo(maskHref(maskBareUserinfo(url)));
+  if (plain.includes('***@')) return plain;
+  return movedUserinfoMask(url) ?? plain;
 }
 
 /** Masks query values, drops the fragment and removes user information of an absolute or relative href for
  * display. The user name goes with the password, because either one can be the secret. Up to 0.2.9 both
- * stayed in the output, and so in the error of a refused URL (found by an outside review 2026-09-22). */
+ * stayed in the output, and so in the error of a refused URL (found by an outside review 2026-09-22). It reads only what the
+ * URL parser reads as user information: the shapes of movedUserinfoMask and the name:secret@host form are left to maskUrl,
+ * and to the callers that read them first. */
 export function maskHref(href: string): string {
   try {
     const u = new URL(href);
@@ -1174,7 +1348,7 @@ const SPECIAL_SCHEMES = new Set(['ftp', 'file', 'http', 'https', 'ws', 'wss']);
 /** Leading characters a reader does not see but the URL parser keeps: the Unicode white space, U+0085, U+180E,
  * U+200B and U+FFFD, which the Markdown parser writes for a NUL, and since 0.2.47 every format character (category Cf,
  * such as U+2060, U+200C, U+200D, U+200E and U+00AD) and every default-ignorable code point. */
-const EDGE_INVISIBLE = new RegExp('^[\\s' + String.fromCharCode(0x85, 0x180e, 0x200b, 0xfffd) + '\\p{Cf}\\p{Default_Ignorable_Code_Point}]+', 'u');
+const EDGE_INVISIBLE = new RegExp('^[\\s\\x7f-\\x9f' + String.fromCharCode(0x85, 0x180e, 0x200b, 0xfffd) + '\\p{Cf}\\p{Default_Ignorable_Code_Point}]+', 'u');
 
 /**
  * What a report shows in place of a link target whose user information the URL parser and a person may read at
@@ -1295,7 +1469,9 @@ export function markBaseMaskedLinks(blocks: ReadonlyArray<{ links: Array<{ rawHr
 }
 
 // Bases of every special scheme, to see whether a target depends on its base at all.
-const PROBE_BASES = ['http://base.invalid/dir/', 'https://base.invalid/dir/', 'ws://base.invalid/dir/', 'wss://base.invalid/dir/', 'ftp://base.invalid/dir/', 'file:///dir/'];
+// The file base has a host of its own, so that a file base whose host is real does not count as the base of an absolute
+// target such as file:/sub, which resolves to the host of the base (0.2.50, F49 of the outside review of 2026-12-05).
+const PROBE_BASES = ['http://base.invalid/dir/', 'https://base.invalid/dir/', 'ws://base.invalid/dir/', 'wss://base.invalid/dir/', 'ftp://base.invalid/dir/', 'file://base.invalid/dir/'];
 
 /**
  * Whether a target resolves to the same address against every base. "https:subpage" parses on its own as

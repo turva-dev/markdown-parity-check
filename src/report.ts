@@ -3,13 +3,17 @@
 import type { Finding } from './model.js';
 import type { Report, SourceMeta } from './run.js';
 import { TOOL_NAME } from './version.js';
-import { maskUrl, movedUserinfoMask, redactText } from './normalize.js';
+import { maskBareUserinfo, maskUrl, movedUserinfoMask, redactText } from './normalize.js';
 
 /** Reporting boundary: every string that leaves the tool goes through redactText. Internal comparison
  * has already happened on the original values. */
 export function redactReport(report: Report): Report {
-  return mapStrings(withSourceAddressesMasked(report), redactText);
+  return mapStrings(withSourceAddressesMasked(report), redactText, MASKED);
 }
+
+// The findings arrays that redactFindings has already masked. The masking is not idempotent (https://*** reads as
+// https://***/ a second time), so redactReport leaves them as they are.
+const MASKED = new WeakSet<object>();
 
 /** The source addresses (url, requestedUrl and baseUrl of each side) read through movedUserinfoMask first. A library
  * caller passes meta.baseUrl as it is, and redactText showed https://CORP\erik:secret@host/dir/ whole (n6 of the
@@ -23,17 +27,41 @@ function withSourceAddressesMasked(report: Report): Report {
       const v = out[k];
       // An address that maskUrl accepts is masked the way the CLI masks it before the report (0.2.47): a query value
       // or a fragment that holds a space was shown from the space on.
-      if (typeof v === 'string') out[k] = movedUserinfoMask(v) ?? maskUrl(v);
+      // maskBareUserinfo before maskUrl (0.2.50, F57 of the outside review of 2026-12-05): user:secret@host.example#a=b
+      // is a URL with the scheme "user" and an opaque path for maskUrl, which kept the user information, and the masked
+      // fragment then hid the shape that the report masking reads as a scheme-less credential.
+      if (typeof v === 'string') out[k] = movedUserinfoMask(v) ?? maskUrl(maskBareUserinfo(v));
     }
     return out;
   };
   return { ...report, sources: { ...report.sources, html: mask(report.sources.html)!, markdown: mask(report.sources.markdown)! } };
 }
 
-/** A copy of the value with fn applied to every string in it, however deep. */
-function mapStrings<T>(value: T, fn: (s: string) => string): T {
+/** The findings with every string masked as the report masks it. run applies it to the findings of the object it
+ * returns, which the README says are already masked (0.2.50, F4 and F59 of the outside review of 2026-12-05: a footnote
+ * identifier and a Content-Type value stood there raw, control characters included). The rendered reports leave
+ * them as they are, because masking them a second time changes some shapes: https://*** gains a slash. */
+export function redactFindings<T extends object>(findings: T): T {
+  const out = mapStrings(findings, redactText);
+  MASKED.add(out);
+  return out;
+}
+
+/** Marks findings that redactFindings masked in another thread. The command line runs run in a worker thread, and the
+ * copy that comes back through postMessage is a new object that MASKED does not hold, so renderJson and renderText
+ * masked it a second time (0.2.50, first independent check of 2026-12-06: an excerpt with "(/" printed "(///"). Only
+ * src/deadline.ts calls it, with the findings of a report that run returned in the worker. */
+export function adoptMaskedFindings<T extends object>(findings: T): T {
+  if (findings && typeof findings === 'object') MASKED.add(findings);
+  return findings;
+}
+
+/** A copy of the value with fn applied to every string in it, however deep. An object or array in skip is kept as it
+ * is. */
+function mapStrings<T>(value: T, fn: (s: string) => string, skip?: WeakSet<object>): T {
   const walk = (v: unknown): unknown => {
     if (typeof v === 'string') return fn(v);
+    if (skip && v && typeof v === 'object' && skip.has(v)) return v;
     if (Array.isArray(v)) return v.map(walk);
     if (v && typeof v === 'object') {
       const out: Record<string, unknown> = {};

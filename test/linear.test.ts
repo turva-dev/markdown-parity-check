@@ -14,7 +14,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { assertPublicHost, expandIPv6, isPublicIPv6 } from '../src/netguard.js';
-import { excerpt, findUserinfoSpans, insideHiddenUrlPart, insideParenUserinfo, maskBareUserinfo, maskHref, maskMovedUserinfoTokens, maskParenUserinfo, redactText, stripControlChars } from '../src/normalize.js';
+import { excerpt, findUserinfoSpans, insideHiddenUrlPart, insideParenUserinfo, maskAuthorityUserinfo, maskBareUserinfo, maskHref, maskMovedUserinfoTokens, maskParenUserinfo, redactText, stripControlChars } from '../src/normalize.js';
 
 const OLD_URL_IN_TEXT = /(?:[a-z][a-z0-9+.-]*:\/\/[^\s<>"'()]+|www\.[^\s<>"'()]+|(?<![\w/])\/[^\s<>"'()]*[?#][^\s<>"'()]*|[^\s<>"'()]*\?[\w%.-]+=[^\s<>"'()]*|[\/\\]{2}[^\s<>"'()\/\\?#@]*@[^\s<>"'()]*|(?:https?|ftp|wss?|file):[\/\\]*[^\s<>"'()\/\\?#@]*@[^\s<>"'()]*|(?<![\w.-])(?:localhost|(?:\d{1,3}\.){3}\d{1,3}|(?:[a-z0-9_-]+\.)+(?:[a-z]{2,}|xn--[a-z0-9-]+))(?::\d+)?(?:[\/\\]|#(?=[^\s<>"'()]*=))[^\s<>"'()]*)/giu;
 
@@ -153,9 +153,17 @@ describe('linear-time redaction and address parsing (0.2.2)', () => {
       const before = maskParenUserinfo(stripControlChars(text));
       // The same holds for the user information of a "//" with no scheme before it (a span that starts two characters
       // ahead of its authority, where a "://" span starts at least three characters ahead).
-      if (maskMovedUserinfoTokens(before) !== before || findUserinfoSpans(before, true).some((s) => s.from - s.start === 2)) continue;
+      // 0.2.50: a second URL that opens right after a "(" in the same token is masked as a URL of its own (F56 of the
+      // outside review of 2026-12-05), where the old expression read the whole token as one URL and left the second
+      // one's fragment and user information in place. Texts with a "(" followed by a path or a dotted name are left out.
+      if (maskMovedUserinfoTokens(before) !== before || findUserinfoSpans(before, true).some((s) => s.from - s.start === 2) || /\([^\s<>"'()]*(?:[\/\\?#]|\.[a-z])/iu.test(before)) continue;
       compared++;
-      assert.equal(redactText(text), oldRedactText(text), JSON.stringify(text));
+      // 0.2.50: redactText ends with one more pass of maskAuthorityUserinfo, for a user information that the URL rewrite
+      // brings behind "//" (fuzz of 2026-12-06). Where that pass changes the old result, the old result with the pass is
+      // what is expected.
+      const old = oldRedactText(text);
+      const withLastPass = stripControlChars(maskAuthorityUserinfo(old, true));
+      assert.equal(redactText(text), withLastPass === old ? old : withLastPass, JSON.stringify(text));
     }
     assert.ok(compared > 15000, `compared ${compared} of 20000`);
   });

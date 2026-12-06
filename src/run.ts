@@ -7,6 +7,7 @@ import { extractHtml, HtmlExtractError, MAX_NESTING_DEPTH } from './html.js';
 import { extractMarkdown, MarkdownExtractError } from './markdown.js';
 import type { Extraction, Finding } from './model.js';
 import { LinkTargetError } from './normalize.js';
+import { redactFindings } from './report.js';
 import { TOOL_VERSION } from './version.js';
 
 export interface SourceMeta {
@@ -207,7 +208,7 @@ export function run(html: SourceInput, markdown: SourceInput, options: RunOption
 
   const delivery = deliveryFindings(markdown.meta, markdown.body);
   if (delivery.some((f) => f.severity === 'error')) {
-    report.findings = delivery;
+    report.findings = redactFindings(delivery);
     const c = count(delivery);
     report.summary = { ...report.summary, ...c, result: 'fail', exitCode: 1 };
     return report;
@@ -230,6 +231,8 @@ export function run(html: SourceInput, markdown: SourceInput, options: RunOption
   report.extraction = { html: meta(h), markdown: meta(m) };
   if (h.blocks.length === 0) throw new RunError(`HTML main content is empty (strategy ${h.strategy}); nothing to compare.`);
   if (m.blocks.length === 0) throw new RunError('Markdown content is empty; nothing to compare.');
+  checkLinkTargetTotal(h, 'HTML');
+  checkLinkTargetTotal(m, 'Markdown');
 
   let result: ReturnType<typeof compare>;
   try {
@@ -241,9 +244,26 @@ export function run(html: SourceInput, markdown: SourceInput, options: RunOption
   const findings = [...delivery, ...result.findings];
   const c = count(findings);
   const failing = c.errors > 0 || (options.strict && c.warnings > 0);
-  report.findings = findings;
+  report.findings = redactFindings(findings);
   report.summary = { result: failing ? 'fail' : 'pass', strict: options.strict, ...c, coverage: result.coverage, exitCode: failing ? 1 : 0 };
   return report;
+}
+
+/** Upper bound on the link target characters of one document, every link counted. The comparison keeps the targets of
+ * each block together, so a short Markdown that references one long target thousands of times, over many blocks, ran
+ * the command line out of memory and stopped it with no report (0.2.50, F7 and F12 of the outside review of
+ * 2026-12-05: 152 563 bytes of Markdown, one target referenced 2 000 times in each of 16 paragraphs, ended the process
+ * with a heap out-of-memory error, exit code 134). 64 Mi characters are 128 MiB as UTF-16. */
+export const MAX_LINK_TARGET_TOTAL = 64 * 1024 * 1024;
+
+function checkLinkTargetTotal(e: Extraction, side: string): void {
+  let total = 0;
+  for (const b of e.blocks) {
+    for (const l of b.links) {
+      total += (l.resolved ?? l.rawHref).length + l.text.length;
+      if (total > MAX_LINK_TARGET_TOTAL) throw new RunError(`Comparison limit exceeded: the link targets and link texts of the ${side} are longer than ${MAX_LINK_TARGET_TOTAL} characters together.`);
+    }
+  }
 }
 
 export function errorReport(options: RunOptions, html: SourceMeta | null, markdown: SourceMeta | null, message: string, value?: string): Report {
