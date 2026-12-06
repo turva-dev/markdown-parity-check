@@ -1094,7 +1094,7 @@ function blankStrayEnds(source: string): string {
 export function extractHtml(source: string, options: HtmlExtractOptions = {}): Extraction {
   const profile = options.profile ?? 'generic';
   if (profile !== 'generic' && profile !== 'starlight') throw new HtmlExtractError('Unknown HTML profile.');
-  const doc = parseHtmlDocument(options.fragment ? blankStrayEnds(source) : source, { withStartIndices: true, withEndIndices: true, decodeEntities: true });
+  const doc = parseHtmlDocument(options.fragment ? blankStrayEnds(source) : source, { withStartIndices: true, withEndIndices: true, decodeEntities: true }, options.fragment !== true);
   // Before any selector runs: the selector engine and the extraction below both recurse over the tree.
   const maxDepth = options.maxDepth ?? MAX_NESTING_DEPTH;
   const depth = nestingDepth(doc);

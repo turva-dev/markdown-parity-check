@@ -100,10 +100,12 @@ describe('F30: tables keep content a browser moves out of them', () => {
     assert.ok(t.includes('Orphan'), JSON.stringify(t));
     assert.ok(!t.some((x) => x.includes('Secret')));
   });
-  it('a row inside a moved element is not read twice', () => {
+  it('a row after an element directly in a table is read once, as a row of the table', () => {
+    // A browser closes the div at the row start tag, so the row is the table's (0.2.53; up to 0.2.52 the tool kept the
+    // row inside the div and read it in front of the table).
     const t = extractHtml('<main><table><div><tr><td>Moved</td></tr></div><tr><td>A</td></tr></table></main>').blocks;
     assert.equal(t.filter((b) => b.text.includes('Moved')).length, 1);
-    assert.equal(t.find((b) => b.type === 'table')?.text, 'A');
+    assert.equal(t.find((b) => b.type === 'table')?.text, 'Moved A');
   });
   it('a normal table reads as before (control)', () => {
     const blocks = extractHtml('<main><table><caption>Cap</caption><thead><tr><th>H</th></tr></thead><tbody><tr><td>A</td></tr></tbody></table></main>').blocks;

@@ -8,7 +8,7 @@ import type { Construct, Extension, TokenizeContext } from 'micromark-util-types
 import type { Block, Extraction, ExtractionIssue, Link, ListInfo } from './model.js';
 import { BLOCK_TAGS, extractHtml, HtmlDepthError, MAX_NESTING_DEPTH, opensExcludedSubtree } from './html.js';
 import { Parser } from 'htmlparser2';
-import { EndTagParser, parseHtmlDocument, SCOPE_BOUNDARY_TAGS, scopeIgnoresEndTag } from './endtag.js';
+import { blockStartPops, EndTagParser, parseHtmlDocument, SCOPE_BOUNDARY_TAGS, scopeIgnoresEndTag, tableStartPops } from './endtag.js';
 import { Element, Text, type ChildNode } from 'domhandler';
 import { bareUserinfoSpansOf, movedUserinfoSpansOf, excerpt, extractNumbers, insideHiddenUrlPart, insideUserinfoSpan, LinkTargetError, looseNormalize, markBaseMaskedLinks, MAX_LINK_TARGET_CHARS, normalizeCode, resolveHref, shownField, shownNormalize, strictNormalize, userinfoSpansOf, type UserinfoSpan } from './normalize.js';
 
@@ -459,6 +459,7 @@ const LEADING_TYPES = new Set<string>(['paragraph', 'heading', 'code', 'table', 
 function handle(ctx: Ctx, node: RootContent, listItem?: ListInfo): void {
   switch (node.type) {
     case 'heading': {
+      startBlock(ctx, `h${node.depth}`);
       if (hiddenWrapped(ctx)) return;
       const run: InlineRun = { text: '', links: [] };
       inlineChildren(ctx, node.children, run, node.position?.start.line);
@@ -467,6 +468,9 @@ function handle(ctx: Ctx, node: RootContent, listItem?: ListInfo): void {
       return;
     }
     case 'paragraph': {
+      // A paragraph in a list item is written without <p> in a tight list, so only one outside a list is read as a
+      // <p> start tag.
+      if (ctx.listDepth === 0) startBlock(ctx, 'p');
       if (hiddenWrapped(ctx)) return;
       const run: InlineRun = { text: '', links: [] };
       inlineChildren(ctx, node.children, run, node.position?.start.line);
@@ -475,6 +479,7 @@ function handle(ctx: Ctx, node: RootContent, listItem?: ListInfo): void {
       return;
     }
     case 'code': {
+      startBlock(ctx, 'pre');
       if (hiddenWrapped(ctx)) return;
       const code = normalizeCode(node.value);
       // The shown text goes with a code block too (0.2.50, F37 of the outside review of 2026-12-05): an open <a> before
@@ -483,12 +488,14 @@ function handle(ctx: Ctx, node: RootContent, listItem?: ListInfo): void {
       return;
     }
     case 'table':
+      startTable(ctx);
       if (!hiddenWrapped(ctx)) handleTable(ctx, node, listItem);
       return;
     case 'list': {
       // A Markdown list shows its start number and counts on; its items carry the list kind, the nesting level and
       // the task state for the comparison (0.2.13).
       let n = typeof node.start === 'number' ? node.start : 1;
+      startBlock(ctx, node.ordered === true ? 'ol' : 'ul');
       const listScope = enterContainer(ctx, node.ordered === true ? 'ol' : 'ul');
       for (const item of node.children) {
         const info: ListInfo = { ordered: node.ordered === true, depth: ctx.listDepth, checked: typeof item.checked === 'boolean' ? item.checked : null };
@@ -510,6 +517,7 @@ function handle(ctx: Ctx, node: RootContent, listItem?: ListInfo): void {
       return;
     }
     case 'blockquote': {
+      startBlock(ctx, 'blockquote');
       const scope = enterContainer(ctx, 'blockquote');
       for (const c of node.children) handle(ctx, c);
       leaveContainer(ctx, scope);
@@ -526,6 +534,8 @@ function handle(ctx: Ctx, node: RootContent, listItem?: ListInfo): void {
       ctx.issues.push({ code: 'MARKDOWN_FOOTNOTE_NOT_COMPARED', severity: 'warning', message: `Footnote [^${node.identifier}] is not compared; its text, numbers and links were left out of the comparison.`, line: node.position?.start.line, excerpt: excerpt(footnoteText(node)) });
       return;
     case 'thematicBreak':
+      startBlock(ctx, 'hr');
+      return;
     case 'definition':
     case 'yaml':
       return;
@@ -597,6 +607,31 @@ function readEndTag(wrappers: Wrapper[], containers: ContainerScope[], name: str
     if (wrappers[i]!.name === name) return { container: false, index: i };
     if (boundsScope(wrappers, i, listItem)) return null;
   }
+}
+
+/** A Markdown table is written as a <table> start tag, which a browser reads like one in a raw block (0.2.53,
+ * tableStartPops): directly in an open raw table, row group or row it ends that table, and in body it ends an open
+ * paragraph. The wrappers it pops are dropped and the containers that began above them end with them. Up to 0.2.52 the
+ * raw table stayed open, and a later raw <table> start tag, which now ends the open table, ended it with a hidden
+ * element opened after it. */
+function startTable(ctx: Ctx): void {
+  const pops = tableStartPops(ctx.wrappers.map((w) => w.name.toLowerCase()).reverse(), 'table');
+  if (pops === null || pops === 0) return;
+  const keep = ctx.wrappers.length - pops;
+  closeAbove(ctx.containers, keep);
+  ctx.wrappers = ctx.wrappers.slice(0, keep);
+}
+
+/** A Markdown paragraph, heading, code block, list, blockquote or thematic break is written as the start tag of an
+ * element that ends an open paragraph in a browser (0.2.53, blockStartPops), so a raw <p> that an earlier block left
+ * open, as in "<p hidden>a", ends there with what is open in it. Up to 0.2.52 it stayed open and hid every later
+ * block. A formatting element such as <b> open in that paragraph keeps it open, as in a raw block. */
+function startBlock(ctx: Ctx, name: string): void {
+  const pops = blockStartPops(ctx.wrappers.map((w) => w.name.toLowerCase()).reverse(), name);
+  if (pops === null || pops === 0) return;
+  const keep = ctx.wrappers.length - pops;
+  closeAbove(ctx.containers, keep);
+  ctx.wrappers = ctx.wrappers.slice(0, keep);
 }
 
 /** Marks every container that began with more than `length` wrappers open as ended: a browser popped it with them. */
@@ -808,6 +843,8 @@ function openWrappers(prefix: string, value: string, containers: ContainerScope[
       if (tracking) closeAbove(containers, stack.length);
     },
   }, { decodeEntities: true });
+  // The prefix replays every wrapper still open, so the parser sees whether a table holds a row or cell start tag.
+  parser.dropStrayParts = true;
   parser.endTag = (name) => {
     if (!tracking || !CONTAINER_END_TAGS.has(name)) return scopeIgnoresEndTag(parser.openNames(), name);
     const hit = readEndTag(stack, containers, name);
