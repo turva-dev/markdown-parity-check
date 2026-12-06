@@ -122,10 +122,45 @@ function decoderFor(label: string): InstanceType<typeof TextDecoder> | null {
   }
 }
 
+/** The charset parameter of a Content-Type value, lower-cased, or null. The parameters are read as the WHATWG MIME
+ * parser reads them (0.2.51, F21 of the outside review of 2026-12-05): after the type and subtype, name=value pairs
+ * separated by ";", a quoted value ending at its unescaped closing quote (a backslash escapes the next character), the
+ * first non-empty charset wins. A "charset=" inside another parameter's quoted value is text of that value, not a
+ * parameter: a server could otherwise show this tool a different encoding than a browser uses and hide content from
+ * the comparison. A parameter is its own name (0.2.45, R21.3): x-charset=... is another parameter. */
 function headerCharset(contentType: string | null): string | null {
-  // A parameter of its own: a name that merely ends in "charset" (x-charset=...) is another parameter (0.2.45, R21.3).
-  const m = /(?:^|;)[ \t]*charset=([^;]+)/i.exec(contentType ?? '');
-  return m?.[1] === undefined ? null : m[1].trim().replace(/^"|"$/g, '').toLowerCase();
+  const s = contentType ?? '';
+  let i = s.indexOf(';');
+  while (i >= 0 && i < s.length) {
+    i++; // past the ";"
+    while (i < s.length && (s[i] === ' ' || s[i] === '\t')) i++;
+    let j = i;
+    while (j < s.length && s[j] !== ';' && s[j] !== '=') j++;
+    if (j >= s.length || s[j] === ';') {
+      // A name with no value is no parameter.
+      i = j >= s.length ? -1 : j;
+      continue;
+    }
+    const name = s.slice(i, j).toLowerCase();
+    j++; // past the "="
+    let value = '';
+    if (s[j] === '"') {
+      j++;
+      while (j < s.length && s[j] !== '"') {
+        if (s[j] === '\\' && j + 1 < s.length) j++;
+        value += s[j++];
+      }
+      // What follows the closing quote, up to the next ";", belongs to no parameter.
+      const semi = s.indexOf(';', j);
+      i = semi < 0 ? -1 : semi;
+    } else {
+      const semi = s.indexOf(';', j);
+      value = (semi < 0 ? s.slice(j) : s.slice(j, semi)).trim();
+      i = semi < 0 ? -1 : semi;
+    }
+    if (name === 'charset' && value !== '') return value.toLowerCase();
+  }
+  return null;
 }
 
 /** The encoding a HTML page declares in a meta element among its first 1024 bytes (the HTML standard's prescan). A

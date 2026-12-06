@@ -2,7 +2,7 @@
 
 import { align, resolveLimits, AlignmentLimitError, UNCERTAIN_THRESHOLD, type AlignmentLimits, type Pair } from './align.js';
 import type { Block, Extraction, Finding, FindingSide, Link } from './model.js';
-import { codeWhitespaceKey, excerpt, hrefDifference, looseNormalize, maskBareUserinfo, maskHref, movedUserinfoMask, redactText, relativeHrefRelation, textKey, trimHref, visibleNumbers } from './normalize.js';
+import { codeWhitespaceKey, excerpt, hrefDifference, looseNormalize, maskBareUserinfo, maskHref, movedUserinfoMask, redactText, relativeHrefExcludes, relativeHrefRelation, textKey, trimHref, visibleNumbers } from './normalize.js';
 
 export interface Coverage {
   htmlBlocks: number;
@@ -230,6 +230,9 @@ function compareLinks(out: Finding[], h: Block, m: Block, bothBases: boolean, ma
   // Link targets are compared unmasked; every value that reaches a finding goes through maskHref.
   const { pairs, missing, added } = pairLinks(h.links, m.links, maxSimilarityWork);
   const events: Array<{ hi: number; mi: number }> = [...pairs.map(([hi, mi]) => ({ hi, mi })), ...missing.map((hi) => ({ hi, mi: -1 }))].sort((x, y) => x.hi - y.hi);
+  // The text of a spanned table is not compared at all, so a changed link label is seen only here (0.2.51, F20 of the
+  // outside review of 2026-12-05). A table that only one side reads as a table gets its text compared as prose.
+  const labelsUncompared = h.type === 'table' && m.type === 'table' && (h.spanned === true || m.spanned === true);
   for (const { hi, mi } of events) {
     const hl = h.links[hi]!;
     if (mi < 0) {
@@ -237,6 +240,15 @@ function compareLinks(out: Finding[], h: Block, m: Block, bothBases: boolean, ma
       continue;
     }
     const ml = m.links[mi]!;
+    if (labelsUncompared && hl.text !== ml.text) {
+      const before = excerpt(linkText(hl, ml));
+      const after = excerpt(linkText(ml, hl));
+      if (textKey(hl.text) === textKey(ml.text)) {
+        out.push({ code: 'TEXT_MINOR_CHANGED', severity: 'warning', direction: 'both', message: `The link label differs only in case, punctuation or typographic characters, inside a table with merged cells whose cell text was not compared.`, html: side(h), markdown: side(m), before, after });
+      } else {
+        out.push({ code: 'TEXT_CHANGED', severity: 'error', direction: 'both', message: `The link label differs, inside a table with merged cells whose cell text was not compared.`, html: side(h), markdown: side(m), before, after });
+      }
+    }
     if (sameTarget(hl, ml)) continue;
     const text = linkText(hl, ml);
     if (hl.resolved !== null && ml.resolved !== null) {
@@ -250,6 +262,11 @@ function compareLinks(out: Finding[], h: Block, m: Block, bothBases: boolean, ma
       // Neither side resolved, and relativeHrefRelation found a difference no base can remove.
       const diff = hrefDifference(hl.rawHref, ml.rawHref);
       out.push({ code: 'LINK_TARGET_CHANGED', severity: 'error', direction: 'both', message: `Link "${text}" points to a different relative target (${diff} differs).`, html: side(h), markdown: side(m), before: linkHref(hl, hl.rawHref), after: linkHref(ml, ml.rawHref) });
+    } else if (declaredBaseExcludes(hl, ml) || declaredBaseExcludes(ml, hl)) {
+      // One side was resolved only through the page's own <base href> and the other has no base: no base at all can make
+      // the other's relative form equal to it, so the difference is certain and a declared base must not soften it
+      // (0.2.51, F16 of the outside review of 2026-12-05; README, "A pair that differs under every base").
+      out.push({ code: 'LINK_TARGET_CHANGED', severity: 'error', direction: 'both', message: `Link "${text}" points to a different target: one side is resolved through the <base href> the page declares, and no base URL can make the other relative form equal to it.`, html: side(h), markdown: side(m), before: linkHref(hl, hl.resolved ?? hl.rawHref), after: linkHref(ml, ml.resolved ?? ml.rawHref) });
     } else if (hl.viaDeclaredBase === true && trimHref(hl.rawHref) === trimHref(ml.rawHref)) {
       out.push({ code: 'LINK_UNVERIFIED', severity: 'warning', direction: 'both', message: `Link "${text}" is written the same on both sides, but the HTML declares a <base href> and no base URL is known for the Markdown, so the two relative targets cannot be confirmed to point to the same place. Give --base-url to compare them.`, html: side(h), markdown: side(m), before: linkHref(hl, hl.rawHref), after: linkHref(ml, ml.rawHref) });
     } else {
@@ -260,6 +277,11 @@ function compareLinks(out: Finding[], h: Block, m: Block, bothBases: boolean, ma
     const ml = m.links[mi]!;
     out.push({ code: 'LINK_ADDED', severity: 'error', direction: 'markdown_only', message: `Link "${linkText(ml)}" (${linkHref(ml, ml.rawHref)}) is in the Markdown block but not in the HTML block.`, html: side(h), markdown: side(m), after: linkHref(ml, ml.rawHref) });
   }
+}
+
+/** a was resolved only through the page's own <base href>, b was not resolved, and no base can make b equal a. */
+function declaredBaseExcludes(a: Link, b: Link): boolean {
+  return a.viaDeclaredBase === true && a.resolved !== null && b.resolved === null && relativeHrefExcludes(b.rawHref, a.resolved);
 }
 
 function sameTarget(a: Link, b: Link): boolean {

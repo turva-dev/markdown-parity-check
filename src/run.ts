@@ -120,7 +120,54 @@ function meta(e: Extraction): ExtractionMeta {
  * window of 32 characters, so a doctype with 20 white space characters or more between the words was not seen. The
  * regular expression is sticky, so each call reads from one position only and takes time in proportion to the white
  * space it meets. */
-const DOCTYPE_HTML_AT = /<!doctype\s+html/iy;
+const DOCTYPE_HTML_AT = /<!doctype\s*html/iy;
+
+/** The end of a comment once its opening and the two abrupt shapes are out of the way: "-->" or "--!>", whichever comes
+ * first (0.2.51, F58). Global, so each call reads from the lastIndex it is given. */
+const COMMENT_END = /--!?>/g;
+
+/** White space of the HTML tokenizer: tab, line feed, form feed, carriage return and space. */
+const isHtmlSpace = (c: string | undefined): boolean => c === ' ' || c === '\t' || c === '\n' || c === '\f' || c === '\r';
+
+/** The end tags that start the document in a browser instead of being ignored before the root (HTML standard, the
+ * "before html" and "before head" insertion modes). afterPrologue stops at them (0.2.51, F58). */
+const ROOT_END_TAGS = new Set(['head', 'body', 'html', 'br']);
+
+/** The index after the ">" that ends an end tag whose name is already read, or -1 when it is not closed. The attributes
+ * of an end tag are tokenized like those of a start tag, so a ">" inside a quoted value does not end it. A "=" that
+ * starts an attribute belongs to its name. One pass, no rescan (0.2.51, F58). */
+function endOfEndTag(body: string, from: number): number {
+  const n = body.length;
+  let j = from;
+  while (j < n) {
+    const c = body[j]!;
+    if (c === '>') return j + 1;
+    if (isHtmlSpace(c) || c === '/') {
+      j++;
+      continue;
+    }
+    j++;
+    while (j < n && !isHtmlSpace(body[j]) && body[j] !== '/' && body[j] !== '>' && body[j] !== '=') j++;
+    let k = j;
+    while (k < n && isHtmlSpace(body[k])) k++;
+    if (body[k] !== '=') {
+      j = k;
+      continue;
+    }
+    k++;
+    while (k < n && isHtmlSpace(body[k])) k++;
+    const q = body[k];
+    if (q === '"' || q === "'") {
+      const close = body.indexOf(q, k + 1);
+      if (close < 0) return -1;
+      j = close + 1;
+    } else {
+      j = k;
+      while (j < n && !isHtmlSpace(body[j]) && body[j] !== '>') j++;
+    }
+  }
+  return -1;
+}
 
 function doctypeHtmlAt(body: string, i: number): boolean {
   DOCTYPE_HTML_AT.lastIndex = i;
@@ -135,13 +182,42 @@ function afterPrologue(body: string): string {
     while (i < body.length && /\s/.test(body[i]!)) i++;
     let end: number;
     if (body.startsWith('<!--', i)) {
-      end = body.indexOf('-->', i + 4);
-      if (end < 0) break;
-      i = end + 3;
+      // A comment ends as the HTML standard says, not at the first "-->" after the opening (0.2.51, F58 of the outside
+      // review of 2026-12-05): "<!-->" and "<!--->" end at once, and "--!>" ends a comment like "-->". Looking only for
+      // "-->" from i + 4 let a page that starts with one of these shapes swallow its own doctype and html tags.
+      if (body[i + 4] === '>') {
+        i += 5;
+        continue;
+      }
+      if (body.startsWith('->', i + 4)) {
+        i += 6;
+        continue;
+      }
+      COMMENT_END.lastIndex = i + 4;
+      const hit = COMMENT_END.exec(body);
+      if (hit === null) break;
+      i = hit.index + hit[0].length;
     } else if (body.startsWith('<?', i)) {
       end = body.indexOf('>', i + 2);
       if (end < 0) break;
       i = end + 1;
+    } else if (body.startsWith('</', i)) {
+      // A browser ignores an end tag in front of the root, and "</>" and "</" with no letter after it are a bogus
+      // comment that ends at the first ">". An end tag that starts the document (head, body, html, br) is not skipped
+      // (0.2.51, F58).
+      const next = body.charCodeAt(i + 2);
+      if ((next >= 65 && next <= 90) || (next >= 97 && next <= 122)) {
+        let j = i + 2;
+        while (j < body.length && !isHtmlSpace(body[j]) && body[j] !== '/' && body[j] !== '>') j++;
+        if (ROOT_END_TAGS.has(body.slice(i + 2, j).toLowerCase())) break;
+        end = endOfEndTag(body, j);
+        if (end < 0) break;
+        i = end;
+      } else {
+        end = body.indexOf('>', i + 2);
+        if (end < 0) break;
+        i = end + 1;
+      }
     } else if (body.startsWith('<!', i) && !doctypeHtmlAt(body, i)) {
       end = body.indexOf('>', i + 2);
       if (end < 0) break;
@@ -159,7 +235,8 @@ export function deliveryFindings(md: SourceMeta, body: string): Finding[] {
   if (md.kind !== 'url') return out;
   const ct = (md.contentType ?? '').toLowerCase();
   const type = ct.split(';')[0]!.trim();
-  const looksHtml = /^\s*(?:<!doctype\s+html|<html[\s>])/i.test(afterPrologue(body));
+  // "<html/lang=en>" is an html start tag too: the tag name ends at white space, "/" or ">" (0.2.51, F58).
+  const looksHtml = /^\s*(?:<!doctype\s*html|<html[\s/>])/i.test(afterPrologue(body));
   if (md.status !== undefined && md.status >= 400) {
     out.push({ code: 'DELIVERY_HTTP_ERROR', severity: 'error', direction: 'markdown_only', message: `The Markdown request returned HTTP ${md.status}; the error page is not treated as content.`, before: String(md.status) });
     return out;

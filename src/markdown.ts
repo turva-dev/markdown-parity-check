@@ -75,6 +75,9 @@ interface Ctx {
   wrappers: Wrapper[];
   /** The characters of wrapper prefix written in front of the raw HTML blocks read so far, against MAX_RAW_WRAPPER_WORK. */
   wrapperWork: number;
+  /** The blockquotes, lists and list items the reader is inside, from the outermost (0.2.51, F11 of the outside review of
+   * 2026-12-05): with the wrappers they make the stack a browser reads end tags against (readEndTag). */
+  containers: ContainerScope[];
 }
 
 interface Wrapper {
@@ -145,6 +148,7 @@ function singleOpenTag(v: string): { name: string; attribs: Record<string, strin
  */
 function inlineChildren(ctx: Ctx, children: PhrasingContent[], run: InlineRun, line?: number): void {
   let closes: Map<number, number> | null = null;
+  let nested: Map<string, number[]> | null = null;
   for (let i = 0; i < children.length; i++) {
     const node = children[i]!;
     if (node.type !== 'html') {
@@ -159,7 +163,7 @@ function inlineChildren(ctx: Ctx, children: PhrasingContent[], run: InlineRun, l
     // An inline element the HTML side leaves out (a button, a script, a nav, a role such as navigation) is skipped the
     // same way: up to 0.2.21 only its tags were dropped and its text compared as visible (0.2.22, found by an outside
     // review 2026-10-02).
-    // A left-out foreign element written as self-closing (<svg/>) is closed and empty, as the HTML parser reads it:
+    // A foreign element written as self-closing (<svg/>, <math hidden/>) is closed and empty, as the HTML parser reads it:
     // there is nothing to skip through and nothing to report. Any other tag with a trailing slash is not closed in
     // HTML (<button/> stays open), so it takes the normal path below. Void elements already end at their own tag.
     if (closesItself(tag)) continue;
@@ -175,6 +179,16 @@ function inlineChildren(ctx: Ctx, children: PhrasingContent[], run: InlineRun, l
       if (end < 0) {
         ctx.issues.push({ code: 'MARKDOWN_INLINE_HTML_UNSUPPORTED', severity: 'warning', message: `A ${hiddenTag ? 'hidden' : 'left-out'} inline <${tag.name}> has no matching </${tag.name}> in the same paragraph; its text was compared as visible.`, line: node.position?.start.line ?? line, excerpt: excerpt(node.value) });
         continue;
+      }
+      // A closing tag of the same name below a phrasing node between the two tags ends the element earlier in HTML5 and
+      // on the HTML side (<span hidden>*b </span>shown*</span>), where closingTags saw none. The range is not skipped
+      // then: skipping it would drop text that a browser shows (0.2.51, F6 of the outside review of 2026-12-05).
+      if (end > i + 1) {
+        nested ??= nestedClosers(children);
+        if (hasNestedCloser(nested, tag.name, i, end)) {
+          ctx.issues.push({ code: 'MARKDOWN_INLINE_HTML_UNSUPPORTED', severity: 'warning', message: `The end of a ${hiddenTag ? 'hidden' : 'left-out'} inline <${tag.name}> could not be resolved across Markdown inline nodes (a closing tag or an end-tag sequence sits inside emphasis, a link or a code span); its text was compared as visible.`, line: node.position?.start.line ?? line, excerpt: excerpt(node.value) });
+          continue;
+        }
       }
       i = end;
       continue;
@@ -222,16 +236,67 @@ function inlineChildren(ctx: Ctx, children: PhrasingContent[], run: InlineRun, l
   }
 }
 
-// Foreign elements that may close themselves with a trailing slash. Of the two, only svg is a left-out tag of its own
-// (SKIP_TAGS in html.ts); math is left out only when it carries a left-out role such as navigation, so for math the
-// self-closing rule above applies only in that case.
+// Foreign elements that may close themselves with a trailing slash. Any of them written as self-closing is closed and
+// empty, as HTML5 foreign content and htmlparser2 read it, whether or not the HTML side leaves it out: <math hidden/>
+// and a plain <math/> end at their own tag (0.2.51, F3 of the outside review of 2026-12-05; up to 0.2.50 only a
+// left-out one was treated so, and the text after <math hidden/> up to a stray </math> was skipped silently although
+// a browser shows it).
 const FOREIGN_TAGS = new Set(['svg', 'math']);
 const VOID_TAGS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'source', 'track', 'wbr']);
 
-/** A left-out foreign element written as self-closing: closed and empty, so it neither hides what follows nor takes
- * the closing tag of an element that is open around it (<svg><svg/>hidden</svg> is one svg that holds the text). */
+/** A foreign element written as self-closing: closed and empty, so it neither hides what follows nor takes the closing
+ * tag of an element that is open around it (<svg><svg/>hidden</svg> is one svg that holds the text). */
 function closesItself(t: InlineTag): boolean {
-  return !t.closing && t.selfClosing === true && FOREIGN_TAGS.has(t.name) && opensExcludedSubtree(t.name, t.attribs);
+  return !t.closing && t.selfClosing === true && FOREIGN_TAGS.has(t.name);
+}
+
+/** The elements whose content is raw text, so that a "</name" in a code span or in text ends them as well. */
+const RAW_TEXT_END_RE = /<\/(script|style|textarea|title|xmp|iframe|noembed|noframes|noscript|plaintext)/gi;
+
+/**
+ * For every tag name, the indexes of the children (ascending) that hold a closing tag for it somewhere below a Markdown
+ * phrasing node: an html node inside emphasis, strong, delete or a link, or the text "</script" in a code span or in
+ * text of a raw-text element's name. closingTags pairs only direct sibling html nodes, so such a closing tag is
+ * invisible to it, while HTML5 and the HTML side end the element there (0.2.51, F6 of the outside review of
+ * 2026-12-05). Built once per paragraph, on the first hidden or left-out tag that has a pair, so the cost stays linear.
+ */
+function nestedClosers(children: PhrasingContent[]): Map<string, number[]> {
+  const out = new Map<string, number[]>();
+  const add = (name: string, j: number): void => {
+    const list = out.get(name);
+    if (!list) out.set(name, [j]);
+    else if (list[list.length - 1] !== j) list.push(j);
+  };
+  children.forEach((c, j) => {
+    if (c.type === 'html') return; // direct siblings are closingTags' own business
+    const stack: unknown[] = [c];
+    while (stack.length > 0) {
+      const node = stack.pop() as { type: string; value?: unknown; children?: unknown[] };
+      if (node.type === 'html' && typeof node.value === 'string') {
+        const t = parseInlineTag(node.value);
+        if (t && t.closing) add(t.name, j);
+      } else if ((node.type === 'inlineCode' || node.type === 'text') && typeof node.value === 'string') {
+        RAW_TEXT_END_RE.lastIndex = 0;
+        for (let m = RAW_TEXT_END_RE.exec(node.value); m; m = RAW_TEXT_END_RE.exec(node.value)) add(m[1]!.toLowerCase(), j);
+      }
+      if (Array.isArray(node.children)) for (const k of node.children) stack.push(k);
+    }
+  });
+  return out;
+}
+
+/** Whether a child strictly between from and to holds a closing tag of the given name below a phrasing node. */
+function hasNestedCloser(nested: Map<string, number[]>, name: string, from: number, to: number): boolean {
+  const list = nested.get(name);
+  if (!list) return false;
+  let lo = 0;
+  let hi = list.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (list[mid]! <= from) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo < list.length && list[lo]! < to;
 }
 
 /**
@@ -422,11 +487,13 @@ function handle(ctx: Ctx, node: RootContent, listItem?: ListInfo): void {
       // A Markdown list shows its start number and counts on; its items carry the list kind, the nesting level and
       // the task state for the comparison (0.2.13).
       let n = typeof node.start === 'number' ? node.start : 1;
+      const listScope = enterContainer(ctx, node.ordered === true ? 'ol' : 'ul');
       for (const item of node.children) {
         const info: ListInfo = { ordered: node.ordered === true, depth: ctx.listDepth, checked: typeof item.checked === 'boolean' ? item.checked : null };
         if (node.ordered === true) info.ordinal = n;
         n++;
         ctx.listDepth++;
+        const scope = enterContainer(ctx, 'li');
         let first = true;
         for (const child of item.children) {
           // The first child carries the item's list context whatever it is: a paragraph is the item text, a heading,
@@ -434,13 +501,18 @@ function handle(ctx: Ctx, node: RootContent, listItem?: ListInfo): void {
           handle(ctx, child, first && LEADING_TYPES.has(child.type) ? info : undefined);
           first = false;
         }
+        leaveContainer(ctx, scope);
         ctx.listDepth--;
       }
+      leaveContainer(ctx, listScope);
       return;
     }
-    case 'blockquote':
+    case 'blockquote': {
+      const scope = enterContainer(ctx, 'blockquote');
       for (const c of node.children) handle(ctx, c);
+      leaveContainer(ctx, scope);
       return;
+    }
     case 'html':
       handleRawHtml(ctx, node.value, node.position?.start.line, listItem);
       return;
@@ -458,6 +530,96 @@ function handle(ctx: Ctx, node: RootContent, listItem?: ListInfo): void {
     default:
       if ('children' in node) for (const c of (node as Parent).children) handle(ctx, c as RootContent);
   }
+}
+
+/**
+ * The raw HTML elements open around a block and the Markdown blockquotes, lists and list items around it are one stack
+ * in a browser, and every end tag is read against it (0.2.51, F11 of the outside review of 2026-12-05). Up to 0.2.50 the
+ * wrapper stack was one for the whole document and the containers were not in it, so "> <div hidden>" hid every later
+ * block in silence. A container sits in that stack between the wrappers below its depth on entry and those above it.
+ * When a container ends, its end tag (</blockquote>, </li>, and </ul> or </ol> after the last item) is read by
+ * readEndTag like any other end tag; a closing tag in a raw block that pops a wrapper below a container, or a raw
+ * </blockquote>, </ul>, </ol> or </li> that reaches it, ends the container in the same way (openWrappers). The release
+ * fuzz of 0.2.51 found what the first version missed: an element that bounds the scope of the end tag (such as
+ * template, object or marquee; boundsScope holds the whole set) makes the browser ignore it, and the end tag of a
+ * container that ended early ends the next open element of its name further out.
+ */
+interface ContainerScope {
+  /** The number of wrappers open when the container began. */
+  depth: number;
+  /** The tag name of the end tag the container writes: blockquote, li, ul or ol. */
+  end: string;
+  /** An end tag has already ended the container. */
+  closed: boolean;
+}
+
+function enterContainer(ctx: Ctx, end: string): ContainerScope {
+  const scope = { depth: ctx.wrappers.length, end, closed: false };
+  ctx.containers.push(scope);
+  return scope;
+}
+
+function leaveContainer(ctx: Ctx, scope: ContainerScope): void {
+  const hit = readEndTag(ctx.wrappers, ctx.containers, scope.end);
+  if (hit !== null) {
+    let keep = hit.index;
+    if (hit.container) {
+      keep = ctx.containers[hit.index]!.depth;
+      for (let j = hit.index; j < ctx.containers.length; j++) ctx.containers[j]!.closed = true;
+    } else {
+      closeAbove(ctx.containers, keep);
+    }
+    if (ctx.wrappers.length > keep) ctx.wrappers = ctx.wrappers.slice(0, keep);
+  }
+  ctx.containers.pop();
+}
+
+/**
+ * What an end tag of `name` ends in a browser, read from the innermost open element: a wrapper of that name (its index
+ * in the wrapper stack) or an open container that writes that end tag (its index in the container chain). Null when an
+ * element that bounds the scope comes first (boundsScope, and for </li> an open list as well) or when nothing matches:
+ * the browser ignores the tag then.
+ */
+function readEndTag(wrappers: Wrapper[], containers: ContainerScope[], name: string): { container: boolean; index: number } | null {
+  const listItem = name === 'li';
+  let c = containers.length - 1;
+  for (let i = wrappers.length - 1; ; i--) {
+    // The containers that began with more than i wrappers open sit above wrapper i.
+    for (; c >= 0 && containers[c]!.depth > i; c--) {
+      const container = containers[c]!;
+      if (container.closed) continue;
+      if (container.end === name) return { container: true, index: c };
+      if (listItem && (container.end === 'ul' || container.end === 'ol')) return null;
+    }
+    if (i < 0) return null;
+    if (wrappers[i]!.name === name) return { container: false, index: i };
+    if (boundsScope(wrappers, i, listItem)) return null;
+  }
+}
+
+/** Marks every container that began with more than `length` wrappers open as ended: a browser popped it with them. */
+function closeAbove(containers: ContainerScope[], length: number): void {
+  for (const c of containers) if (c.depth > length) c.closed = true;
+}
+
+// The elements that bound the scope an end tag such as </blockquote> or </li> searches in HTML ("has an element in
+// scope"): with one of them open inside the container, the browser ignores the container's end tag. The MathML and SVG
+// names bound it only inside math or svg; htmlparser2 gives the names in lower case.
+const SCOPE_BOUNDARY_TAGS = new Set(['applet', 'caption', 'html', 'table', 'td', 'th', 'marquee', 'object', 'template']);
+const MATH_SCOPE_TAGS = new Set(['mi', 'mo', 'mn', 'ms', 'mtext', 'annotation-xml']);
+const SVG_SCOPE_TAGS = new Set(['foreignobject', 'desc', 'title']);
+
+/** Whether the element at `i` in the wrapper stack bounds the scope of an end tag; for </li> (list item scope) ul and ol
+ * bound it as well. */
+function boundsScope(stack: Wrapper[], i: number, listItem: boolean): boolean {
+  // htmlparser2 writes some SVG names in their camel case (foreignObject), so the name is compared in lower case.
+  const name = stack[i]!.name.toLowerCase();
+  if (SCOPE_BOUNDARY_TAGS.has(name) || (listItem && (name === 'ul' || name === 'ol'))) return true;
+  const root = MATH_SCOPE_TAGS.has(name) ? 'math' : SVG_SCOPE_TAGS.has(name) ? 'svg' : null;
+  if (root !== null) {
+    for (let j = 0; j < i; j++) if (stack[j]!.name === root) return true;
+  }
+  return false;
 }
 
 /** Plain text of a footnote definition for the report excerpt. */
@@ -482,7 +644,7 @@ function handleRawHtml(ctx: Ctx, value: string, line: number | undefined, listIt
   if (ctx.wrapperWork > MAX_RAW_WRAPPER_WORK) {
     throw new MarkdownExtractError(`Raw HTML wrapper limit exceeded: the elements that raw HTML blocks leave open are written in front of every later block, and this document needs more than ${MAX_RAW_WRAPPER_WORK} characters of that. The comparison was not run; close the elements within the block that opens them.`);
   }
-  ctx.wrappers = openWrappers(prefix + value);
+  ctx.wrappers = openWrappers(prefix, value, ctx.containers);
   if (ctx.wrappers.length > ctx.maxDepth) throw new HtmlDepthError(ctx.wrappers.length, ctx.maxDepth);
   const fragment = relevant ? prefix + value : value;
   // Text check for the fallback warning, taken from the parsed DOM rather than from regex stripping:
@@ -494,7 +656,7 @@ function handleRawHtml(ctx: Ctx, value: string, line: number | undefined, listIt
   const textOnly = strictNormalize(rawText);
   let parsed: Extraction | null = null;
   try {
-    parsed = extractHtml(`<body>${fragment}</body>`, { selector: 'body', baseUrl: ctx.base, maxDepth: ctx.maxDepth + 1 });
+    parsed = extractHtml(`<body>${fragment}</body>`, { selector: 'body', baseUrl: ctx.base, maxDepth: ctx.maxDepth + 1, fragment: true });
   } catch (err) {
     // A block nested past the caller's limit stops the comparison like the same nesting in the HTML page does
     // (run.ts turns this into the RunError, exit 2). Any other parse failure still falls back to the warning.
@@ -576,10 +738,19 @@ function hiddenWrapped(ctx: Ctx): boolean {
  * inside them: </ul> ends an open <li hidden> (MP-07). The parser is not ended, because ending it closes every open
  * element and the open ones are the answer. The stack is written in front of every following raw block, so the caller
  * stops the comparison when it is deeper than the nesting limit, as the same nesting is on the HTML side.
+ *
+ * The end tags in the value are read the way a browser reads them against the wrappers and the Markdown containers
+ * around the block (0.2.51, F11 and the release fuzz): a closing tag that pops a wrapper ends every container that began
+ * above it, and a </blockquote>, </ul>, </ol> or </li> goes through readEndTag, so it ends the container it reaches
+ * together with every wrapper opened inside it, and it is ignored where an element bounds its scope. htmlparser2 alone
+ * ignores such a tag when no wrapper has its name, and pops a wrapper of that name that sits below the container.
  */
-function openWrappers(fragment: string): Wrapper[] {
+function openWrappers(prefix: string, value: string, containers: ContainerScope[]): Wrapper[] {
   const stack: Wrapper[] = [];
-  const parser = new Parser({
+  // The prefix replays the wrappers already open; it is written first and on its own, so that only the end tags of the
+  // value touch the containers. The tokenizer treats the two writes as one text.
+  let tracking = false;
+  const parser: EndTagParser = new EndTagParser({
     onopentag(name, attribs) {
       const covers = attribs['hidden'] !== undefined || attribs['aria-hidden'] === 'true' || opensExcludedSubtree(name, attribs);
       const wrapper: Wrapper = { name, covers };
@@ -593,10 +764,51 @@ function openWrappers(fragment: string): Wrapper[] {
     },
     onclosetag() {
       stack.pop();
+      if (tracking) closeAbove(containers, stack.length);
     },
   }, { decodeEntities: true });
-  parser.write(fragment);
+  parser.endTag = (name) => {
+    if (!tracking || !CONTAINER_END_TAGS.has(name)) return false;
+    const hit = readEndTag(stack, containers, name);
+    // A wrapper of that name is the element htmlparser2 pops as well.
+    if (hit !== null && !hit.container) return false;
+    if (hit !== null) {
+      for (let j = hit.index; j < containers.length; j++) containers[j]!.closed = true;
+      parser.popTo(containers[hit.index]!.depth, () => stack.length);
+    }
+    return true;
+  };
+  parser.write(prefix);
+  tracking = true;
+  parser.write(value);
   return stack;
+}
+
+const CONTAINER_END_TAGS = new Set(['blockquote', 'ul', 'ol', 'li']);
+
+/** htmlparser2's Parser, which shows each end tag to `endTag` first and skips it when that handled it (openWrappers). It
+ * reads the name and pops elements through two members htmlparser2 keeps private, readTagName and popElement, so
+ * package.json pins htmlparser2 to exactly 12.0.0 (an install never brings another version under it), and
+ * test/review-1206-k10d.test.ts fails when either member stops working. */
+class EndTagParser extends Parser {
+  endTag: ((name: string) => boolean) | null = null;
+
+  override onclosetag(start: number, endIndex: number): void {
+    const name = (this as unknown as { readTagName(start: number, endIndex: number): string }).readTagName(start, endIndex).toLowerCase();
+    if (this.endTag !== null && this.endTag(name)) {
+      // What htmlparser2's own onclosetag does with its positions for a tag it ignores.
+      this.endIndex = endIndex;
+      this.startIndex = endIndex + 1;
+      return;
+    }
+    super.onclosetag(start, endIndex);
+  }
+
+  /** Pops open elements until `length()` is at most `depth`, the way a matched end tag pops them. */
+  popTo(depth: number, length: () => number): void {
+    const pop = this as unknown as { popElement(implied: boolean): void };
+    while (length() > depth) pop.popElement(true);
+  }
 }
 
 /** The text of an HTML fragment as a parser sees it, its text nodes joined with a space and not normalized: comments and
@@ -719,12 +931,26 @@ function scanOpenTag(s: string, i: number): { end: number; slashes: number[] } |
     j = p;
   }
   if (j < limit && s.charCodeAt(j) === 0x2f) j++;
-  if (j < limit && s.charCodeAt(j) === 0x3e) return { end: j + 1, slashes };
+  // A blank line ends a paragraph, so CommonMark inline HTML cannot hold one, and a tag that does is no candidate: the
+  // slashes of "See ref=https://evil.example/phish>" in the next paragraph are not the value of the "<a" before the
+  // blank line, and swapping them hid a GFM autolink in silence (0.2.51, F39 of the outside review of 2026-12-05).
+  if (j < limit && s.charCodeAt(j) === 0x3e) return BLANK_LINE_RE.test(s.slice(i, j + 1)) ? null : { end: j + 1, slashes };
   return null;
 }
 
-function shieldUnquotedSlashes(text: string): string {
-  if (!text.includes('<') || text.includes(SLASH_SHIELD)) return text;
+// A line ending, optional spaces or tabs, another line ending; a CRLF pair is one line ending.
+const BLANK_LINE_RE = /(?:\r\n|\r(?!\n)|\n)[ \t]*(?:\r\n|\r(?!\n)|\n)/;
+
+interface ShieldedTag {
+  start: number;
+  slashes: number[];
+}
+
+/** The text with the slashes of the candidate tags swapped, and the tags that were shielded. A tag whose start is in
+ * skip is left as it is (the caller dropped it after the check below). */
+function shieldUnquotedSlashes(text: string, skip?: ReadonlySet<number>): { text: string; tags: ShieldedTag[] } {
+  const tags: ShieldedTag[] = [];
+  if (!text.includes('<') || text.includes(SLASH_SHIELD)) return { text, tags };
   let out: string | null = null;
   let copied = 0;
   for (let i = text.indexOf('<'); i >= 0; i = text.indexOf('<', i + 1)) {
@@ -732,14 +958,53 @@ function shieldUnquotedSlashes(text: string): string {
     if (!((c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a))) continue;
     const tag = scanOpenTag(text, i);
     if (tag === null || tag.slashes.length === 0) continue;
-    out ??= '';
-    for (const at of tag.slashes) {
-      out += text.slice(copied, at) + SLASH_SHIELD;
-      copied = at + 1;
+    if (!skip?.has(i)) {
+      out ??= '';
+      for (const at of tag.slashes) {
+        out += text.slice(copied, at) + SLASH_SHIELD;
+        copied = at + 1;
+      }
+      tags.push({ start: i, slashes: tag.slashes });
     }
     i = tag.end - 1;
   }
-  return out === null ? text : out + text.slice(copied);
+  return { text: out === null ? text : out + text.slice(copied), tags };
+}
+
+/**
+ * The start of every shielded tag one of whose swapped slashes did not end up inside an html node (inline or block) of
+ * the tree: the scan reads a tag where the Markdown parser reads something else (after a backslash, in a code span, in a
+ * link target), and a swapped slash there can take a link away from the autolink reading (0.2.51, F39 of the outside
+ * review of 2026-12-05). The offsets of the tree are those of the text that was parsed, which is the text the swap was
+ * made in: one UTF-16 unit for one, so nothing moved.
+ */
+function misplacedShields(tree: Root, tags: ShieldedTag[]): Set<number> {
+  const spans: Array<[number, number]> = [];
+  const stack: unknown[] = [tree];
+  while (stack.length > 0) {
+    const node = stack.pop() as { type: string; position?: { start: { offset?: number }; end: { offset?: number } }; children?: unknown[] };
+    if (node.type === 'html') {
+      const a = node.position?.start.offset;
+      const b = node.position?.end.offset;
+      if (a !== undefined && b !== undefined) spans.push([a, b]);
+      continue;
+    }
+    if (Array.isArray(node.children)) for (const c of node.children) stack.push(c);
+  }
+  spans.sort((x, y) => x[0] - y[0]);
+  const inside = (at: number): boolean => {
+    let lo = 0;
+    let hi = spans.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (spans[mid]![0] <= at) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo > 0 && at < spans[lo - 1]![1];
+  };
+  const bad = new Set<number>();
+  for (const t of tags) if (t.slashes.some((at) => !inside(at))) bad.add(t.start);
+  return bad;
 }
 
 /** Puts the slashes back in every string of the tree, with an explicit stack. */
@@ -791,13 +1056,30 @@ const listAfterIndentedCodeExtension: Extension = { document: Object.fromEntries
 export function extractMarkdown(source: string, options: MarkdownExtractOptions = {}): Extraction {
   const mode = options.frontMatter ?? 'keep';
   const fm = scanFrontMatter(source, mode);
-  const shielded = shieldUnquotedSlashes(fm.text);
-  const tree: Root = fromMarkdown(shielded, { extensions: [gfm(), listAfterIndentedCodeExtension], mdastExtensions: [gfmFromMarkdown()] });
-  if (shielded !== fm.text) unshieldTree(tree);
+  const parse = (text: string): Root => fromMarkdown(text, { extensions: [gfm(), listAfterIndentedCodeExtension], mdastExtensions: [gfmFromMarkdown()] });
+  let shielded = shieldUnquotedSlashes(fm.text);
+  let tree: Root = parse(shielded.text);
+  // Every swapped slash must end up inside an html node. A tag that fails is dropped from the shielding and the text is
+  // parsed again; after two such rounds whatever is left is parsed unshielded. At most four parses (0.2.51, F39).
+  if (shielded.tags.length > 0) {
+    const dropped = new Set<number>();
+    for (let round = 0; round < 2 && shielded.tags.length > 0; round++) {
+      const bad = misplacedShields(tree, shielded.tags);
+      if (bad.size === 0) break;
+      for (const start of bad) dropped.add(start);
+      shielded = shieldUnquotedSlashes(fm.text, dropped);
+      tree = parse(shielded.text);
+    }
+    if (shielded.tags.length > 0 && misplacedShields(tree, shielded.tags).size > 0) {
+      shielded = { text: fm.text, tags: [] };
+      tree = parse(fm.text);
+    }
+  }
+  if (shielded.text !== fm.text) unshieldTree(tree);
   const maxDepth = options.maxDepth ?? MAX_NESTING_DEPTH;
   const depth = treeDepth(tree);
   if (depth > maxDepth) throw new MarkdownExtractError(`Markdown nesting depth ${depth} exceeds the limit of ${maxDepth} levels; the comparison was not run.`);
-  const ctx: Ctx = { base: options.baseUrl ?? null, source: fm.text, blocks: [], notes: [], issues: [], definitions: collectDefinitions(tree), listDepth: 0, maxDepth, wrappers: [], wrapperWork: 0 };
+  const ctx: Ctx = { base: options.baseUrl ?? null, source: fm.text, blocks: [], notes: [], issues: [], definitions: collectDefinitions(tree), listDepth: 0, maxDepth, wrappers: [], wrapperWork: 0, containers: [] };
   // The body goes to excerpt as it is (0.2.50, F5 of the outside review of 2026-12-05): collapsing its white space first
   // turned a tab or a line break after the colon of "https://user:<tab>secret@host/p" into a plain space, which the
   // masking reads as prose. excerpt collapses the white space after it has masked the raw text.

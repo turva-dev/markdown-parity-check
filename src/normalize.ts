@@ -1563,6 +1563,49 @@ export function hrefDifference(a: string, b: string): string {
 export type HrefRelation = 'same' | 'different' | 'uncertain';
 
 /**
+ * Whether a relative reference can be ruled out as pointing to a resolved URL under every possible base (0.2.51, F16 of
+ * the outside review of 2026-12-05). The comparison asks it when one link was resolved only through the page's own
+ * <base href> and the other has no base: /a and /b differ under every base, so a <base href> on the page must not turn
+ * that provable difference into a warning. It answers true only when it is sure, and false whenever some base could make
+ * the reference equal to the URL, so false is the safe answer:
+ * - only an http or https URL is considered (a base that gives one is itself http or https);
+ * - a root-relative reference (/p?q#f) fixes the path, query and fragment whatever the base is;
+ * - a path-relative reference without "." or ".." segments (guide/a?q#f) fixes the end of the path, the query and the
+ *   fragment, and the base supplies only the directory in front;
+ * - a reference with an empty path (?q, #f) keeps the base path, so only the parts it writes constrain the URL;
+ * - a network-path reference (//host/p), a dot segment, an empty reference or one the parser refuses: not ruled out.
+ */
+export function relativeHrefExcludes(rawHref: string, resolved: string): boolean {
+  let u: URL;
+  try {
+    u = new URL(resolved);
+  } catch {
+    return false;
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+  const x = urlParserInput(rawHref);
+  if (x === '') return false;
+  // The path part reads a backslash as a slash for an http or https base; a query or a fragment does not.
+  const path = (x.split(/[?#]/, 1)[0] ?? '').replace(/\\/g, '/');
+  if (path.startsWith('//')) return false;
+  let n: URL;
+  try {
+    // Only the written parts are read from this: the path of a root-relative or path-relative reference does not depend
+    // on the base, and neither do its query and fragment.
+    n = new URL(x, 'https://h.invalid/');
+  } catch {
+    return false;
+  }
+  if (path === '') {
+    if (x.startsWith('#')) return u.hash !== n.hash;
+    return u.search !== n.search || u.hash !== n.hash;
+  }
+  if (path.startsWith('/')) return u.pathname !== n.pathname || u.search !== n.search || u.hash !== n.hash;
+  if (path.split('/').some((s) => /^(?:\.|%2e){1,2}$/i.test(s))) return false;
+  return !u.pathname.endsWith('/' + n.pathname.slice(1)) || u.search !== n.search || u.hash !== n.hash;
+}
+
+/**
  * The string the URL parser actually reads (WHATWG URL, basic URL parser): leading and trailing C0 controls
  * and spaces are removed, and so is every ASCII tab and newline wherever it is. ".\t./guide" is "../guide" to
  * the parser, so counting ".." segments in the raw text found none where the parser climbs one (found by an

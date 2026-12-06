@@ -85,9 +85,13 @@ describe('MP-04: an excluded raw HTML block is not a skipped-text warning', () =
   it('MP-04 a script block stays silent (control)', () => {
     passes(check('<p>Public</p>', '<script>var a = 1;</script>\n\nPublic'));
   });
-  it('MP-04 text the extractor does not read still warns, a header directly under the fragment body (control)', () => {
+  // Changed in 0.2.51 (F10 of the outside review of 2026-12-05): up to 0.2.50 a header directly under the synthetic body
+  // of a raw block was read as page chrome and dropped with a warning. In a rendered page it sits inside the article, so
+  // it is content and is compared.
+  it('MP-04 a header directly under the fragment body is content, not page chrome (0.2.51)', () => {
     const ex = extractMarkdown('<header>Site name</header>\n\nPublic');
-    assert.ok(ex.issues.some((i) => i.code === 'MARKDOWN_RAW_HTML_SKIPPED'));
+    assert.ok(!ex.issues.some((i) => i.code === 'MARKDOWN_RAW_HTML_SKIPPED'));
+    assert.ok(ex.blocks.some((b) => b.text.includes('Site name')));
   });
 });
 
