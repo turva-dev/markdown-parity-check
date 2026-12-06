@@ -8,7 +8,7 @@ import type { Construct, Extension, TokenizeContext } from 'micromark-util-types
 import type { Block, Extraction, ExtractionIssue, Link, ListInfo } from './model.js';
 import { BLOCK_TAGS, extractHtml, HtmlDepthError, MAX_NESTING_DEPTH, opensExcludedSubtree } from './html.js';
 import { Parser } from 'htmlparser2';
-import { blockStartPops, EndTagParser, parseHtmlDocument, SCOPE_BOUNDARY_TAGS, scopeIgnoresEndTag, tableStartPops } from './endtag.js';
+import { blockStartPops, CONTAINER_PLACEHOLDER, EndTagParser, FORMATTING_TAGS, parseHtmlDocument, putsMarker, readsAsAnyOther, SCOPE_BOUNDARY_TAGS, scopeIgnoresEndTag, tableStartPops, type TreeOps } from './endtag.js';
 import { Element, Text, type ChildNode } from 'domhandler';
 import { bareUserinfoSpansOf, movedUserinfoSpansOf, excerpt, extractNumbers, insideHiddenUrlPart, insideUserinfoSpan, LinkTargetError, looseNormalize, markBaseMaskedLinks, MAX_LINK_TARGET_CHARS, normalizeCode, resolveHref, shownField, shownNormalize, strictNormalize, userinfoSpansOf, type UserinfoSpan } from './normalize.js';
 
@@ -79,14 +79,24 @@ interface Ctx {
   /** The blockquotes, lists and list items the reader is inside, from the outermost (0.2.51, F11 of the outside review of
    * 2026-12-05): with the wrappers they make the stack a browser reads end tags against (readEndTag). */
   containers: ContainerScope[];
+  /** Formatting elements (b, i, a and the rest of FORMATTING_TAGS) that a block or a paragraph closed and that stay on
+   * the browser's list of active formatting elements, the outermost first: a browser opens them again for the next text
+   * and at the line break after a block (0.2.54, reopenWrappers). */
+  afeOff: Wrapper[];
 }
 
 interface Wrapper {
   name: string;
   /** The element hides what it holds: hidden, aria-hidden, or a subtree the HTML side leaves out (nav, form, a role). */
   covers: boolean;
+  /** The element is hidden by an element that left the stack from around it and still holds it (a form a </form> took
+   * off the stack, 0.2.54). A clone a browser opens of it, as a formatting element opened again, is not. */
+  held?: boolean;
   /** The href of a visible anchor, which the blocks inside get as their link. */
   href?: string;
+  /** The namespace of an element in SVG (1) or MathML (2): a b or an a there is no formatting element and is not opened
+   * again, and a Markdown block's start tag leaves it (breakOut). */
+  ns?: number;
 }
 
 interface InlineRun {
@@ -456,35 +466,51 @@ function handleTable(ctx: Ctx, table: Table, listItem?: ListInfo): void {
 
 const LEADING_TYPES = new Set<string>(['paragraph', 'heading', 'code', 'table', 'html']);
 
-function handle(ctx: Ctx, node: RootContent, listItem?: ListInfo): void {
+/** Reads a flow node and, where micromark writes a line break after it, reads that line break (boundary). A link
+ * definition, front matter and a footnote definition write nothing where they stand. */
+function handleFlow(ctx: Ctx, node: RootContent, listItem?: ListInfo, tight = false, lineAfter = true): void {
+  handle(ctx, node, listItem, tight);
+  if (lineAfter && !SILENT_TYPES.has(node.type)) boundary(ctx);
+}
+
+const SILENT_TYPES = new Set<string>(['definition', 'yaml', 'toml', 'footnoteDefinition']);
+
+/** `tight`: the node is a child of an item of a tight list, where micromark writes a paragraph without <p>. */
+function handle(ctx: Ctx, node: RootContent, listItem?: ListInfo, tight = false): void {
   switch (node.type) {
     case 'heading': {
       startBlock(ctx, `h${node.depth}`);
-      if (hiddenWrapped(ctx)) return;
-      const run: InlineRun = { text: '', links: [] };
-      inlineChildren(ctx, node.children, run, node.position?.start.line);
-      const text = strictNormalize(run.text);
-      if (text !== '') push(ctx, { type: 'heading', text, ...shownField(run.text), depth: node.depth, links: run.links, ...(listItem ? { list: listItem } : {}) }, node);
+      withReopened(ctx, () => {
+        if (hiddenWrapped(ctx)) return;
+        const run: InlineRun = { text: '', links: [] };
+        inlineChildren(ctx, node.children, run, node.position?.start.line);
+        const text = strictNormalize(run.text);
+        if (text !== '') push(ctx, { type: 'heading', text, ...shownField(run.text), depth: node.depth, links: run.links, ...(listItem ? { list: listItem } : {}) }, node);
+      });
       return;
     }
     case 'paragraph': {
-      // A paragraph in a list item is written without <p> in a tight list, so only one outside a list is read as a
-      // <p> start tag.
-      if (ctx.listDepth === 0) startBlock(ctx, 'p');
-      if (hiddenWrapped(ctx)) return;
-      const run: InlineRun = { text: '', links: [] };
-      inlineChildren(ctx, node.children, run, node.position?.start.line);
-      const text = strictNormalize(run.text);
-      if (text !== '') push(ctx, { type: listItem ? 'listItem' : 'paragraph', text, ...shownField(run.text), links: run.links, ...(listItem ? { list: listItem } : {}) }, node);
+      // A paragraph in an item of a tight list is written without <p>; every other one, a loose list's included (0.2.54;
+      // up to 0.2.53 only one outside a list), is read as a <p> start tag.
+      if (!tight) startBlock(ctx, 'p');
+      withReopened(ctx, () => {
+        if (hiddenWrapped(ctx)) return;
+        const run: InlineRun = { text: '', links: [] };
+        inlineChildren(ctx, node.children, run, node.position?.start.line);
+        const text = strictNormalize(run.text);
+        if (text !== '') push(ctx, { type: listItem ? 'listItem' : 'paragraph', text, ...shownField(run.text), links: run.links, ...(listItem ? { list: listItem } : {}) }, node);
+      });
       return;
     }
     case 'code': {
       startBlock(ctx, 'pre');
-      if (hiddenWrapped(ctx)) return;
-      const code = normalizeCode(node.value);
-      // The shown text goes with a code block too (0.2.50, F37 of the outside review of 2026-12-05): an open <a> before
-      // the block takes its text as the link text, and that text showed a password after a line break whole.
-      if (code.trim() !== '') push(ctx, { type: 'code', text: strictNormalize(code), ...shownField(code), code, links: [], ...(listItem ? { list: listItem } : {}) }, node);
+      withReopened(ctx, () => {
+        if (hiddenWrapped(ctx)) return;
+        const code = normalizeCode(node.value);
+        // The shown text goes with a code block too (0.2.50, F37 of the outside review of 2026-12-05): an open <a> before
+        // the block takes its text as the link text, and that text showed a password after a line break whole.
+        if (code.trim() !== '') push(ctx, { type: 'code', text: strictNormalize(code), ...shownField(code), code, links: [], ...(listItem ? { list: listItem } : {}) }, node);
+      });
       return;
     }
     case 'table':
@@ -495,23 +521,31 @@ function handle(ctx: Ctx, node: RootContent, listItem?: ListInfo): void {
       // A Markdown list shows its start number and counts on; its items carry the list kind, the nesting level and
       // the task state for the comparison (0.2.13).
       let n = typeof node.start === 'number' ? node.start : 1;
+      // micromark writes <p> in every item of a loose list: one that is spread or has a spread item.
+      const loose = node.spread === true || node.children.some((item) => item.spread === true);
       startBlock(ctx, node.ordered === true ? 'ol' : 'ul');
       const listScope = enterContainer(ctx, node.ordered === true ? 'ol' : 'ul');
+      boundary(ctx);
       for (const item of node.children) {
         const info: ListInfo = { ordered: node.ordered === true, depth: ctx.listDepth, checked: typeof item.checked === 'boolean' ? item.checked : null };
         if (node.ordered === true) info.ordinal = n;
         n++;
         ctx.listDepth++;
         const scope = enterContainer(ctx, 'li');
+        // A line break follows <li> unless the item is empty or a tight one that starts with its text.
+        if (item.children.length > 0 && (loose || item.children[0]!.type !== 'paragraph')) boundary(ctx);
         let first = true;
-        for (const child of item.children) {
+        item.children.forEach((child, k) => {
           // The first child carries the item's list context whatever it is: a paragraph is the item text, a heading,
-          // code, a table or raw HTML keep their own type with the context on them (MP-05, MP-06).
-          handle(ctx, child, first && LEADING_TYPES.has(child.type) ? info : undefined);
+          // code, a table or raw HTML keep their own type with the context on them (MP-05, MP-06). The text of a tight
+          // item that ends it has no line break after it.
+          const endsTight = !loose && child.type === 'paragraph' && k === item.children.length - 1;
+          handleFlow(ctx, child, first && LEADING_TYPES.has(child.type) ? info : undefined, !loose, !endsTight);
           first = false;
-        }
+        });
         leaveContainer(ctx, scope);
         ctx.listDepth--;
+        boundary(ctx);
       }
       leaveContainer(ctx, listScope);
       return;
@@ -519,7 +553,8 @@ function handle(ctx: Ctx, node: RootContent, listItem?: ListInfo): void {
     case 'blockquote': {
       startBlock(ctx, 'blockquote');
       const scope = enterContainer(ctx, 'blockquote');
-      for (const c of node.children) handle(ctx, c);
+      boundary(ctx);
+      for (const c of node.children) handleFlow(ctx, c);
       leaveContainer(ctx, scope);
       return;
     }
@@ -581,7 +616,7 @@ function leaveContainer(ctx: Ctx, scope: ContainerScope): void {
     } else {
       closeAbove(ctx.containers, keep);
     }
-    if (ctx.wrappers.length > keep) ctx.wrappers = ctx.wrappers.slice(0, keep);
+    popWrappers(ctx, keep);
   }
   ctx.containers.pop();
 }
@@ -615,28 +650,137 @@ function readEndTag(wrappers: Wrapper[], containers: ContainerScope[], name: str
  * raw table stayed open, and a later raw <table> start tag, which now ends the open table, ended it with a hidden
  * element opened after it. */
 function startTable(ctx: Ctx): void {
+  breakOut(ctx);
   const pops = tableStartPops(ctx.wrappers.map((w) => w.name.toLowerCase()).reverse(), 'table');
   if (pops === null || pops === 0) return;
-  const keep = ctx.wrappers.length - pops;
-  closeAbove(ctx.containers, keep);
-  ctx.wrappers = ctx.wrappers.slice(0, keep);
+  popWrappers(ctx, ctx.wrappers.length - pops);
 }
 
 /** A Markdown paragraph, heading, code block, list, blockquote or thematic break is written as the start tag of an
  * element that ends an open paragraph in a browser (0.2.53, blockStartPops), so a raw <p> that an earlier block left
  * open, as in "<p hidden>a", ends there with what is open in it. Up to 0.2.52 it stayed open and hid every later
- * block. A formatting element such as <b> open in that paragraph keeps it open, as in a raw block. */
+ * block. A formatting element such as <b> open in that paragraph closes with it and stays on the list of active
+ * formatting elements (popWrappers), as in a raw block (0.2.54). A heading start tag then also ends a raw heading that is
+ * the current node (0.2.54): a Markdown container or a reopened formatting element opened after the raw heading is the
+ * current node instead and keeps it open, so the rule reads both stacks (innermostWrapper). */
 function startBlock(ctx: Ctx, name: string): void {
+  breakOut(ctx);
   const pops = blockStartPops(ctx.wrappers.map((w) => w.name.toLowerCase()).reverse(), name);
-  if (pops === null || pops === 0) return;
-  const keep = ctx.wrappers.length - pops;
-  closeAbove(ctx.containers, keep);
-  ctx.wrappers = ctx.wrappers.slice(0, keep);
+  if (pops !== null && pops > 0) popWrappers(ctx, ctx.wrappers.length - pops);
+  if (HEADING_NAME.test(name)) {
+    const inner = innermostWrapper(ctx);
+    if (inner !== null && HEADING_NAME.test(inner.name.toLowerCase())) popWrappers(ctx, ctx.wrappers.length - 1);
+  }
 }
+
+const HEADING_NAME = /^h[1-6]$/;
 
 /** Marks every container that began with more than `length` wrappers open as ended: a browser popped it with them. */
 function closeAbove(containers: ContainerScope[], length: number): void {
   for (const c of containers) if (c.depth > length) c.closed = true;
+}
+
+/** The innermost element of the stack a browser holds, the wrappers and the Markdown containers together: the last
+ * wrapper, or null where no wrapper is open or a container began after the last one. */
+function innermostWrapper(ctx: Ctx): Wrapper | null {
+  const last = ctx.wrappers[ctx.wrappers.length - 1];
+  if (last === undefined) return null;
+  for (const c of ctx.containers) if (!c.closed && c.depth === ctx.wrappers.length) return null;
+  return last;
+}
+
+/**
+ * Pops the wrappers from `keep` on, as a browser pops those elements (0.2.54): the containers that began above them
+ * end, and a formatting element among them stays on the list of active formatting elements, closed (ctx.afeOff), to be
+ * opened again for later text. A cell or a caption among them clears the list back to the marker it put there, with the
+ * entries after it; an applet, marquee, object or template leaves its marker, so only the entries after it open again.
+ */
+function popWrappers(ctx: Ctx, keep: number): void {
+  if (ctx.wrappers.length <= keep) return;
+  const names = ctx.wrappers.map((w) => w.name.toLowerCase()).reverse();
+  // The wrappers are popped by another element's tag, never by their own end tag, so a marker an applet, object, marquee
+  // or template put on the list stays there: the formatting elements opened inside it open again, and the ones before
+  // it no longer do (0.2.54, EndTagParser.closed).
+  let reopen = ctx.afeOff;
+  for (let i = ctx.wrappers.length - 1; i >= keep; i--) {
+    const w = ctx.wrappers[i]!;
+    const at = ctx.wrappers.length - 1 - i;
+    if (FORMATTING_TAGS.has(names[at]!) && w.ns === undefined) reopen = [w, ...reopen];
+    else if (putsMarker(names, at)) {
+      // A cell or a caption is closed as a browser closes one, which clears the list back to its marker.
+      if (!CELL_TAGS.has(names[at]!)) break;
+      reopen = [];
+    }
+  }
+  ctx.afeOff = reopen;
+  closeAbove(ctx.containers, keep);
+  ctx.wrappers = ctx.wrappers.slice(0, keep);
+}
+
+/** Whether the current node is an element of svg or math that is no integration point: a browser reads the next text
+ * as foreign content and opens no formatting element again, and a Markdown block's start tag leaves it. The namespace
+ * decides since 0.2.54: a desc in math is no integration point, an mtext in svg is none either. */
+function foreignOpen(ctx: Ctx): boolean {
+  const w = innermostWrapper(ctx);
+  if (w === null || w.ns === undefined) return false;
+  const n = w.name.toLowerCase();
+  return w.ns === 1 ? !SVG_POINT_TAGS.has(n) : !MATH_TEXT_TAGS.has(n);
+}
+
+const SVG_POINT_TAGS = new Set(['foreignobject', 'desc', 'title']);
+const MATH_TEXT_TAGS = new Set(['mi', 'mo', 'mn', 'ms', 'mtext']);
+
+/** A Markdown block's start tag (p, a heading, pre, a list, blockquote, hr, table) leaves svg or math as in a browser: the
+ * foreign elements close up to the nearest HTML element or integration point (0.2.54). Up to 0.2.53 they stayed open,
+ * and the next raw block closed them together with the Markdown container that began after them. */
+function breakOut(ctx: Ctx): void {
+  let keep = ctx.wrappers.length;
+  while (foreignOpen(ctx) && keep > 0) {
+    keep--;
+    popWrappers(ctx, keep);
+  }
+}
+const CELL_TAGS = new Set(['td', 'th', 'caption']);
+
+/**
+ * Opens again, as wrappers, the formatting elements a browser reopens (ctx.afeOff), each inside the one before, and
+ * returns how many. Up to 0.2.53 "<p><b hidden>x" before a Markdown paragraph kept the paragraph open, and a raw
+ * "<p hidden><b>x" hid the next block although a browser closes the hidden paragraph and opens the b again outside it.
+ */
+function reopenWrappers(ctx: Ctx): number {
+  if (ctx.afeOff.length === 0 || foreignOpen(ctx)) return 0;
+  const n = ctx.afeOff.length;
+  for (const w of ctx.afeOff) ctx.wrappers.push({ ...w, held: false });
+  ctx.afeOff = [];
+  if (ctx.wrappers.length > ctx.maxDepth) throw new HtmlDepthError(ctx.wrappers.length, ctx.maxDepth);
+  return n;
+}
+
+/** The line break micromark writes after a block and after <ul>, <ol>, <blockquote> and most <li> is text, and a
+ * browser opens the closed formatting elements again for it where it stands; they stay open around the blocks that
+ * follow until an end tag closes them. In a table's structure the line break is white space the table keeps, and
+ * nothing is opened. */
+function boundary(ctx: Ctx): void {
+  const inner = innermostWrapper(ctx);
+  if (inner !== null && TABLE_MODE_TAGS.has(inner.name.toLowerCase())) return;
+  reopenWrappers(ctx);
+}
+
+/** Reads the text of a Markdown block with the closed formatting elements opened again around it, as a browser opens
+ * them inside the block's element, and closes them after, where the block's end tag closes them. */
+function withReopened(ctx: Ctx, read: () => void): void {
+  const saved = ctx.afeOff;
+  const before = ctx.wrappers.length;
+  if (reopenWrappers(ctx) === 0) {
+    read();
+    return;
+  }
+  try {
+    read();
+  } finally {
+    ctx.wrappers = ctx.wrappers.slice(0, before);
+    ctx.afeOff = saved;
+  }
 }
 
 // The elements that bound the scope an end tag such as </blockquote> or </li> searches in HTML ("has an element in
@@ -668,38 +812,55 @@ function footnoteText(node: Nodes): string {
 /** A raw HTML block in Markdown is parsed with the HTML extractor so its content takes part in the
  * comparison; the report shows that this happened. Comments and bare tags without text yield nothing. */
 function handleRawHtml(ctx: Ctx, value: string, line: number | undefined, listItem?: ListInfo): void {
+  // The closed formatting elements are opened again in front of the block (0.2.54): a browser has already done so at the
+  // line break before it, and in a table's structure, where it has not, the next text or table part the block writes
+  // reads the same either way.
+  reopenWrappers(ctx);
+  // A table part's start tag outside any table is dropped (0.2.54) where the parse sees whether a table is open: with
+  // the wrappers written in front of the block, or with no table among them.
+  const strays = !ctx.wrappers.some((w) => w.name.toLowerCase() === 'table');
   // Wrappers an earlier raw block left open are written in front of this one, on the same line, so the extractor
   // sees the same element tree a browser would and hides what a covering wrapper still holds (P07). A wrapper that
   // hides is written with the hidden attribute whatever hid it, and an anchor with its href.
-  const prefix = ctx.wrappers.map((w) => `<${w.name}${w.covers ? ' hidden' : ''}${w.href !== undefined ? ` href="${w.href.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}"` : ''}>`).join('');
+  // A held wrapper is written hidden with a mark of its own, so the next stack knows a clone of it is not hidden.
+  const prefix = ctx.wrappers.map(wrapperTag).join('');
   // The stack always follows the prefix, because a closing tag here may end an element opened earlier. The extractor
   // sees the prefix only while an open element hides content or links it: with nothing of the kind open the block is
   // read on its own, as before (a long run of unclosed visible tags costs the stack but no tree per block).
-  const relevant = ctx.wrappers.some((w) => w.covers || w.href !== undefined);
+  // An open table counts as well (0.2.54): a table part's start tag in the block closes what a browser moved out of the
+  // table, as in a "<div hidden>" before a "<tr>", and read on its own the block kept it open.
+  const relevant = ctx.wrappers.some((w) => w.covers || w.held === true || w.href !== undefined || w.name.toLowerCase() === 'table');
   ctx.wrapperWork += prefix.length;
   if (ctx.wrapperWork > MAX_RAW_WRAPPER_WORK) {
     throw new MarkdownExtractError(`Raw HTML wrapper limit exceeded: the elements that raw HTML blocks leave open are written in front of every later block, and this document needs more than ${MAX_RAW_WRAPPER_WORK} characters of that. The comparison was not run; close the elements within the block that opens them.`);
   }
-  ctx.wrappers = openWrappers(prefix, value, ctx.containers);
+  // The extraction reads the block with a placeholder where a Markdown container stands among the wrappers (0.2.54), so
+  // a raw heading or p start tag in a list item does not close one opened before the list, as a browser keeps it. It is
+  // taken from the wrappers and containers as they stand in front of the block, before the block's own tags move them.
+  const framed = relevant ? containerPrefix(ctx, prefix) : '';
+  const opened = openWrappers(prefix, value, ctx.containers, ctx.maxDepth + 8);
+  ctx.wrappers = opened.stack;
+  ctx.afeOff = opened.reopen;
   if (ctx.wrappers.length > ctx.maxDepth) throw new HtmlDepthError(ctx.wrappers.length, ctx.maxDepth);
-  const fragment = relevant ? prefix + value : value;
+  const fragment = relevant ? framed + value : value;
+  const dropStrayParts = relevant || strays;
   // Text check for the fallback warning, taken from the parsed DOM rather than from regex stripping:
   // comments are not text, and script, style, template and noscript are page machinery on both sides,
   // so their content does not count as skipped text. Hidden elements are left out, as in the extraction.
   // Raw, not normalized (0.2.50, F40 of the outside review of 2026-12-05): the excerpt masks the text before its white
   // space collapses, and a password after a tab in a raw block showed whole when the text came here normalized.
-  const rawText = visibleText(fragment);
+  const rawText = visibleText(fragment, dropStrayParts);
   const textOnly = strictNormalize(rawText);
   let parsed: Extraction | null = null;
   try {
-    parsed = extractHtml(`<body>${fragment}</body>`, { selector: 'body', baseUrl: ctx.base, maxDepth: ctx.maxDepth + 1, fragment: true });
+    parsed = extractHtml(`<body>${fragment}</body>`, { selector: 'body', baseUrl: ctx.base, maxDepth: ctx.maxDepth + 1, fragment: true, dropStrayParts });
   } catch (err) {
     // A block nested past the caller's limit stops the comparison like the same nesting in the HTML page does
     // (run.ts turns this into the RunError, exit 2). Any other parse failure still falls back to the warning.
     // The wrapper body is one level the block does not have, so the limit passed above is one higher and the
     // reported depth one lower: the block is held to the same limit, and reported in the same terms, as the
     // same element tree on the HTML side.
-    if (err instanceof HtmlDepthError) throw new HtmlDepthError(err.depth - 1, ctx.maxDepth);
+    if (err instanceof HtmlDepthError) throw new HtmlDepthError(err.depth - 1, ctx.maxDepth, err.atLeast);
     // A link target over the limit stops the comparison, as it does on the HTML side.
     if (err instanceof LinkTargetError) throw err;
     parsed = null;
@@ -761,9 +922,27 @@ function rawLeadsItem(value: string): boolean {
   return false;
 }
 
+/** `prefix` (one start tag per wrapper, handleRawHtml) with a CONTAINER_PLACEHOLDER start tag where each open Markdown
+ * container began. */
+function containerPrefix(ctx: Ctx, prefix: string): string {
+  if (!ctx.containers.some((c) => !c.closed)) return prefix;
+  const tags = ctx.wrappers.map(wrapperTag);
+  let out = '';
+  for (let i = 0; i <= tags.length; i++) {
+    for (const c of ctx.containers) if (!c.closed && c.depth === i) out += `<${CONTAINER_PLACEHOLDER}>`;
+    if (i < tags.length) out += tags[i];
+  }
+  return out;
+}
+
+/** The start tag a wrapper is written with in front of a raw block (handleRawHtml). */
+function wrapperTag(w: Wrapper): string {
+  return `<${w.name}${w.covers ? ' hidden' : w.held === true ? ` hidden ${HELD_MARK}` : ''}${w.href !== undefined ? ` href="${w.href.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}"` : ''}>`;
+}
+
 /** Whether a raw HTML wrapper from an earlier block that hides what it holds is around a block written now (placement). */
 function hiddenWrapped(ctx: Ctx): boolean {
-  return placement(ctx).some((w) => w.covers);
+  return placement(ctx).some((w) => w.covers || w.held === true);
 }
 
 // The elements that put a browser's tree builder in table mode when they are the current node: content the table has
@@ -821,32 +1000,82 @@ function placement(ctx: Ctx): Wrapper[] {
  * other end tag is ignored where an element that bounds its scope is open inside the wrapper of its name, as on the HTML
  * side (0.2.52, O1 of Tek-958, scopeIgnoresEndTag).
  */
-function openWrappers(prefix: string, value: string, containers: ContainerScope[]): Wrapper[] {
+function openWrappers(prefix: string, value: string, containers: ContainerScope[], depthCap: number): { stack: Wrapper[]; reopen: Wrapper[] } {
   const stack: Wrapper[] = [];
   // The prefix replays the wrappers already open; it is written first and on its own, so that only the end tags of the
   // value touch the containers. The tokenizer treats the two writes as one text.
   let tracking = false;
+  // The parser reopens formatting elements and runs the adoption agency on this stack (0.2.54): a reopened element is a
+  // wrapper like any other, and the adoption agency takes wrappers out of the middle of the stack.
+  const tree: TreeOps = {
+    opened: () => stack[stack.length - 1],
+    create: (name, attribs) => wrapperFor(name, unheld(attribs)),
+    // A node the adoption agency moves under another element is held by an element that left the stack only where its
+    // new parent is.
+    append(node, parent) {
+      const w = node as Wrapper;
+      if (parent !== undefined && (parent as Wrapper).held === true) w.held = true;
+      else delete w.held;
+    },
+    moveChildren() {},
+    restack(nodes) {
+      stack.length = 0;
+      for (const n of nodes) stack.push(n as Wrapper);
+    },
+    // A form that leaves the stack from under open elements still holds them, so a form the HTML side leaves out keeps
+    // hiding them (0.2.54).
+    detached(node, inner) {
+      const held = node as Wrapper;
+      if (!held.covers && held.held !== true) return;
+      for (const w of inner) (w as Wrapper).held = true;
+    },
+    // A formatting element the adoption agency takes out from around a Markdown container: the containers that began
+    // after it now begin one wrapper lower.
+    lifted(index) {
+      for (const c of containers) if (!c.closed && c.depth > index) c.depth--;
+    },
+  };
   const parser: EndTagParser = new EndTagParser({
     onopentag(name, attribs) {
-      const covers = attribs['hidden'] !== undefined || attribs['aria-hidden'] === 'true' || opensExcludedSubtree(name, attribs);
-      const wrapper: Wrapper = { name, covers };
-      if (name === 'a' && attribs['href'] !== undefined && !covers) {
-        // The href is written into the prefix of every raw HTML block that follows while the anchor is open, so a long
-        // one costs its length for each of them (0.2.39), also inside a wrapper that hides the blocks and never resolves it.
-        if (attribs['href'].length > MAX_LINK_TARGET_CHARS) throw new LinkTargetError(attribs['href'].length);
-        wrapper.href = attribs['href'];
-      }
-      stack.push(wrapper);
+      const w = wrapperFor(name, attribs);
+      const ns = parser.foreignAt(0);
+      if (ns !== 0) w.ns = ns;
+      stack.push(w);
     },
     onclosetag() {
       stack.pop();
       if (tracking) closeAbove(containers, stack.length);
     },
-  }, { decodeEntities: true });
+  }, { decodeEntities: true }, tree);
+  parser.depthCap = depthCap;
+  // A Markdown container opened after the innermost wrapper is the current node in a browser (0.2.54).
+  parser.containerInnermost = () => containers.some((c) => !c.closed && c.depth === stack.length);
+  parser.containerDepth = () => {
+    let depth = -1;
+    for (const c of containers) if (!c.closed && c.depth > depth) depth = c.depth;
+    return depth;
+  };
+  // A Markdown container that began inside the formatting element would move with it in a browser; the containers are
+  // not on the parser's stack, so the element is closed as htmlparser2 closes it (a named limit of the README).
+  parser.adoptable = (index) => !containers.some((c) => !c.closed && c.depth > index);
+  parser.liftDepth = (index) => {
+    let depth = Number.POSITIVE_INFINITY;
+    for (const c of containers) if (!c.closed && c.depth > index && c.depth < depth) depth = c.depth;
+    return depth === Number.POSITIVE_INFINITY ? index + 1 : depth;
+  };
   // The prefix replays every wrapper still open, so the parser sees whether a table holds a row or cell start tag.
   parser.dropStrayParts = true;
   parser.endTag = (name) => {
-    if (!tracking || !CONTAINER_END_TAGS.has(name)) return scopeIgnoresEndTag(parser.openNames(), name);
+    if (tracking && !CONTAINER_END_TAGS.has(name) && readsAsAnyOther(name)) {
+      // A Markdown container is special in a browser: an "any other end tag" such as </span> is ignored when one began
+      // inside the element of that name (0.2.54). Up to 0.2.53 it popped the element and ended the container.
+      for (let w = stack.length - 1; w >= 0; w--) {
+        if (stack[w]!.name !== name) continue;
+        if (containers.some((c) => !c.closed && c.depth > w)) return true;
+        break;
+      }
+    }
+    if (!tracking || !CONTAINER_END_TAGS.has(name)) return scopeIgnoresEndTag(parser.openNames(), name, (i) => parser.foreignAt(i), parser.foreignRootOpen());
     const hit = readEndTag(stack, containers, name);
     // A wrapper of that name is the element htmlparser2 pops as well.
     if (hit !== null && !hit.container) return false;
@@ -859,7 +1088,35 @@ function openWrappers(prefix: string, value: string, containers: ContainerScope[
   parser.write(prefix);
   tracking = true;
   parser.write(value);
-  return stack;
+  return { stack, reopen: parser.reopenable().map((r) => wrapperFor(r.name, unheld(r.attribs))) };
+}
+
+// The attribute a held wrapper carries in the prefix, next to hidden (handleRawHtml).
+const HELD_MARK = 'data-markdown-parity-check-held';
+
+/** The attributes of a clone of an element: a held element's mark and the hidden attribute written with it go. */
+function unheld(attribs: Record<string, string>): Record<string, string> {
+  if (attribs[HELD_MARK] === undefined) return attribs;
+  const out = { ...attribs };
+  delete out[HELD_MARK];
+  delete out['hidden'];
+  return out;
+}
+
+/** The wrapper for an element a raw block opens: whether it hides what it holds, and the href of a visible anchor. */
+function wrapperFor(name: string, attribs: Record<string, string>): Wrapper {
+  const held = attribs[HELD_MARK] !== undefined;
+  const own = held ? unheld(attribs) : attribs;
+  const covers = own['hidden'] !== undefined || own['aria-hidden'] === 'true' || opensExcludedSubtree(name, own);
+  const wrapper: Wrapper = { name, covers };
+  if (held) wrapper.held = true;
+  if (name === 'a' && attribs['href'] !== undefined && !covers) {
+    // The href is written into the prefix of every raw HTML block that follows while the anchor is open, so a long
+    // one costs its length for each of them (0.2.39), also inside a wrapper that hides the blocks and never resolves it.
+    if (attribs['href'].length > MAX_LINK_TARGET_CHARS) throw new LinkTargetError(attribs['href'].length);
+    wrapper.href = attribs['href'];
+  }
+  return wrapper;
 }
 
 const CONTAINER_END_TAGS = new Set(['blockquote', 'ul', 'ol', 'li']);
@@ -869,7 +1126,7 @@ const TABLE_PART_TAGS = new Set(['caption', 'colgroup', 'col', 'thead', 'tbody',
 
 /** The text of an HTML fragment as a parser sees it, its text nodes joined with a space and not normalized: comments and
  * machinery elements excluded. */
-function visibleText(fragment: string): string {
+function visibleText(fragment: string, dropStrayParts: boolean): string {
   const parts: string[] = [];
   // The mode says where the nodes stand, read the way html.ts reads a table the page hides (0.2.52, T1 of Tek-958):
   // 'open' anywhere else; 'table' in the structure of a hidden table, row group or row, where a cell or caption is
@@ -898,7 +1155,7 @@ function visibleText(fragment: string): string {
       }
     }
   };
-  walk(parseHtmlDocument(fragment).children);
+  walk(parseHtmlDocument(fragment, {}, false, undefined, dropStrayParts).children);
   return parts.join(' ');
 }
 
@@ -1150,7 +1407,7 @@ export function extractMarkdown(source: string, options: MarkdownExtractOptions 
   const maxDepth = options.maxDepth ?? MAX_NESTING_DEPTH;
   const depth = treeDepth(tree);
   if (depth > maxDepth) throw new MarkdownExtractError(`Markdown nesting depth ${depth} exceeds the limit of ${maxDepth} levels; the comparison was not run.`);
-  const ctx: Ctx = { base: options.baseUrl ?? null, source: fm.text, blocks: [], notes: [], issues: [], definitions: collectDefinitions(tree), listDepth: 0, maxDepth, wrappers: [], wrapperWork: 0, containers: [] };
+  const ctx: Ctx = { base: options.baseUrl ?? null, source: fm.text, blocks: [], notes: [], issues: [], definitions: collectDefinitions(tree), listDepth: 0, maxDepth, wrappers: [], wrapperWork: 0, containers: [], afeOff: [] };
   // The body goes to excerpt as it is (0.2.50, F5 of the outside review of 2026-12-05): collapsing its white space first
   // turned a tab or a line break after the colon of "https://user:<tab>secret@host/p" into a plain space, which the
   // masking reads as prose. excerpt collapses the white space after it has masked the raw text.
@@ -1163,7 +1420,7 @@ export function extractMarkdown(source: string, options: MarkdownExtractOptions 
   } else if (fm.looksLikeYaml) {
     ctx.issues.push({ code: 'MARKDOWN_POSSIBLE_FRONT_MATTER', severity: 'warning', message: 'The document starts with a fenced block that looks like YAML front matter. It was compared as written (nothing is removed by default); pass --front-matter strip if it is metadata.', line: 1, excerpt: fmExcerpt() });
   }
-  for (const child of tree.children) handle(ctx, child);
+  for (const child of tree.children) handleFlow(ctx, child);
   if (fm.skippedLines > 0) {
     for (const b of ctx.blocks) if (b.location.line !== undefined) b.location.line += fm.skippedLines;
     for (const i of ctx.issues) if (i.code !== 'MARKDOWN_FRONT_MATTER_STRIPPED' && i.line !== undefined) i.line += fm.skippedLines;

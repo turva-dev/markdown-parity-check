@@ -125,9 +125,10 @@ describe('an element that closes a paragraph', () => {
   it('closes the paragraph with what is open in it', () => {
     assert.equal(blockStartPops(['p', 'body'], 'li'), 1);
     assert.equal(blockStartPops(['span', 'p', 'body'], 'div'), 2);
+    // Since 0.2.54 a formatting element closes with the paragraph and the parser opens it again (Tek-961).
+    assert.equal(blockStartPops(['b', 'p', 'body'], 'div'), 2);
   });
-  it('leaves the paragraph to htmlparser2 across a formatting element, another such element or a button', () => {
-    assert.equal(blockStartPops(['b', 'p', 'body'], 'div'), null);
+  it('leaves the paragraph to htmlparser2 across another such element or a button', () => {
     assert.equal(blockStartPops(['li', 'p', 'body'], 'div'), null);
     assert.equal(blockStartPops(['button', 'p', 'body'], 'div'), null);
     assert.equal(blockStartPops(['form', 'span', 'p', 'body'], 'div'), null);
@@ -141,7 +142,8 @@ describe('an element that closes a paragraph', () => {
   });
   it('leaves a paragraph a browser has closed already to a later table start tag', () => {
     assert.equal(tableStartPops(['li', 'p', 'body'], 'table'), 0);
-    assert.equal(tableStartPops(['b', 'p', 'body'], 'table'), 0);
+    // Since 0.2.54 the table start tag closes the paragraph with a formatting element in it (Tek-961).
+    assert.equal(tableStartPops(['b', 'p', 'body'], 'table'), 2);
   });
 });
 

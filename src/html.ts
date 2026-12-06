@@ -1,7 +1,7 @@
 // HTML main-content extraction into the shared block model. Uses htmlparser2 (parsing) and css-select
 // (selectors). No JavaScript is executed; dynamic pages are compared as served.
 
-import { parseHtmlDocument } from './endtag.js';
+import { parseHtmlDocument, ParseDepthStop } from './endtag.js';
 import { selectAll, selectOne } from 'css-select';
 import { Element, Text, type AnyNode, type ChildNode, type Document, type ParentNode } from 'domhandler';
 import type { Block, Extraction, ExtractionIssue, Link, ListInfo } from './model.js';
@@ -23,6 +23,9 @@ export interface HtmlExtractOptions {
    * header or footer directly under the wrapper is content and not page chrome (0.2.51, F10 of the outside review of
    * 2026-12-05). */
   fragment?: boolean;
+  /** Internal, with fragment: a table part's start tag outside any table is dropped, as on a page (0.2.54). The Markdown
+   * extractor sets it where the raw block is read with every element still open around it, or with no table open. */
+  dropStrayParts?: boolean;
 }
 
 export class HtmlExtractError extends Error {
@@ -1029,10 +1032,14 @@ function pickRoot(doc: Document, selector: string | undefined, notes: string[], 
 /** The nesting limit was exceeded. A subclass so a caller that otherwise tolerates a parse failure (raw HTML
  * inside Markdown) can tell a limit from any other failure and let the limit through. */
 export class HtmlDepthError extends HtmlExtractError {
-  constructor(readonly depth: number, readonly limit: number) {
-    super(`HTML nesting depth ${depth} exceeds the limit of ${limit} levels; the comparison was not run.`);
+  /** `atLeast`: the parse stopped at this depth (ParseDepthStop), so the document is nested this deep or deeper. */
+  constructor(readonly depth: number, readonly limit: number, readonly atLeast = false) {
+    super(`HTML nesting depth ${depth} exceeds the limit of ${limit} levels; ${atLeast ? 'the parse stopped at that depth and ' : ''}the comparison was not run.`);
   }
 }
+
+/** How far past the nesting limit the tree may grow before the parse stops (ParseDepthStop). */
+const DEPTH_STOP_MARGIN = 4096;
 
 // Containers whose content never becomes an element of the document (inert or raw text); a <base> inside one is no base.
 const INERT_BASE_ANCESTORS = new Set(['template', 'noscript', 'iframe', 'script', 'style', 'textarea', 'xmp', 'noembed', 'noframes', 'plaintext']);
@@ -1094,9 +1101,20 @@ function blankStrayEnds(source: string): string {
 export function extractHtml(source: string, options: HtmlExtractOptions = {}): Extraction {
   const profile = options.profile ?? 'generic';
   if (profile !== 'generic' && profile !== 'starlight') throw new HtmlExtractError('Unknown HTML profile.');
-  const doc = parseHtmlDocument(options.fragment ? blankStrayEnds(source) : source, { withStartIndices: true, withEndIndices: true, decodeEntities: true }, options.fragment !== true);
-  // Before any selector runs: the selector engine and the extraction below both recurse over the tree.
   const maxDepth = options.maxDepth ?? MAX_NESTING_DEPTH;
+  // A page is read with its doctype deciding quirks mode; the parser stops reopening and moving elements past the limit,
+  // which the depth check below rejects anyway.
+  // A tree that stays deeper than the limit by DEPTH_STOP_MARGIN stops the parse there (0.2.54), so a page nested a
+  // hundred thousand levels, also through formatting elements with blocks in them, is rejected once the parse reaches
+  // that depth; one nested less deep is read whole and reported exactly.
+  let doc: Document;
+  try {
+    doc = parseHtmlDocument(options.fragment ? blankStrayEnds(source) : source, { withStartIndices: true, withEndIndices: true, decodeEntities: true }, options.fragment !== true, maxDepth + 8, options.fragment !== true || options.dropStrayParts === true, maxDepth + DEPTH_STOP_MARGIN);
+  } catch (err) {
+    if (err instanceof ParseDepthStop) throw new HtmlDepthError(err.depth, maxDepth, true);
+    throw err;
+  }
+  // Before any selector runs: the selector engine and the extraction below both recurse over the tree.
   const depth = nestingDepth(doc);
   if (depth > maxDepth) throw new HtmlDepthError(depth, maxDepth);
   const notes: string[] = [];
