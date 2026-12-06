@@ -209,7 +209,11 @@ describe('F40: the excerpt of MARKDOWN_RAW_HTML_PARSED is masked', () => {
   it('shows the address without the password when no separator follows the colon (control)', () => {
     const s = compare(h, `# T\n\n<div>https://user:${T}@host.example/path</div>\n\nPlain.\n`, { strict: true });
     assertAbsent(s, [T]);
-    assert.ok(all(s).includes('https://host.example/path'), all(s).slice(0, 600));
+    // Every address token of the three surfaces, compared whole with ===: the expected token is the masked address
+    // without the user information. (A substring check on a URL literal is CodeQL's
+    // js/incomplete-url-substring-sanitization pattern, alert #9, although this is a test expectation.)
+    const shown = all(s).match(/https?:\/\/[^\s"\\]+/g) ?? [];
+    assert.ok(shown.some((u) => u === 'https://host.example/path'), all(s).slice(0, 600));
   });
 });
 

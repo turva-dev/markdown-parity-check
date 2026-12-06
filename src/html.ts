@@ -1,7 +1,7 @@
 // HTML main-content extraction into the shared block model. Uses htmlparser2 (parsing) and css-select
 // (selectors). No JavaScript is executed; dynamic pages are compared as served.
 
-import { parseDocument } from 'htmlparser2';
+import { parseHtmlDocument } from './endtag.js';
 import { selectAll, selectOne } from 'css-select';
 import { Element, Text, type AnyNode, type ChildNode, type Document, type ParentNode } from 'domhandler';
 import type { Block, Extraction, ExtractionIssue, Link, ListInfo } from './model.js';
@@ -114,6 +114,13 @@ interface Ctx {
   ordinals: Map<Element, Map<Element, number>>;
   /** The path segment of each element, computed once per parent and tag name. */
   segments: Map<Element, string>;
+  /** The depth, the path head and the short path of each element a path was asked for, and of its ancestors (pathOf). */
+  paths: Map<Element, PathInfo>;
+  /** What a browser shows in front of each table the page hides, computed once per table (hiddenTableFoster). */
+  fosterOfHidden: Map<Element, ChildNode[]>;
+  /** The rows, cells and other table parts that stand inside content moved out of a hidden table: the browser puts them
+   * back into that table, so they stay hidden (hiddenTableFoster). */
+  hiddenParts: Set<Element>;
   /** Coverage issues found deep in the walk (a spanned table, a reversed list); shares the array extractHtml
    * returns, the way pickRoot already pushes EXTRACTION_MULTIPLE_ROOTS into it (0.2.16). */
   issues: ExtractionIssue[];
@@ -133,15 +140,63 @@ function lineOf(ctx: Ctx, node: AnyNode): number | undefined {
   return lo + 1;
 }
 
+/** An element's place for pathOf: its depth (the root, or the top of the tree, is 1), its ancestor at depth PATH_HEAD
+ * (itself when it is not that deep), and its whole path when that is at most PATH_HEAD + PATH_TAIL + 1 segments. */
+interface PathInfo {
+  depth: number;
+  head: Element;
+  path?: string;
+}
+
+const PATH_HEAD = 8;
+const PATH_TAIL = 16;
+
+/**
+ * The element's path from the extraction root, one segment per element joined with " > ". A path of more than
+ * PATH_HEAD + PATH_TAIL + 1 segments shows its first PATH_HEAD segments, "(N more)" for the N segments left out, and its
+ * last PATH_TAIL segments (0.2.52, S1 of Tek-958). Up to 0.2.51 every block carried its whole path, so a report grew
+ * with the number of blocks times their depth, and the report masking reads every character of it: 30 000 paragraphs
+ * under 800 wrapper elements made a JSON report of 154 million characters from a 244 kB page, against 14.5 million
+ * with the shortened path. Shorter paths are the same as before. Each element's depth and head are kept in ctx, so a
+ * block costs PATH_TAIL steps and not its depth.
+ */
 function pathOf(ctx: Ctx, el: Element): string {
-  const parts: string[] = [];
+  const own = pathInfo(ctx, el);
+  if (own.path !== undefined) return own.path;
+  const tail: string[] = [];
+  let cur: Element = el;
+  for (let i = 0; i < PATH_TAIL; i++) {
+    tail.push(segment(ctx, cur));
+    cur = cur.parent as Element;
+  }
+  return `${pathInfo(ctx, own.head).path!} > (${own.depth - PATH_HEAD - PATH_TAIL} more) > ${tail.reverse().join(' > ')}`;
+}
+
+function pathInfo(ctx: Ctx, el: Element): PathInfo {
+  const known = ctx.paths.get(el);
+  if (known !== undefined) return known;
+  // The ancestors without a place yet, innermost first: the climb stops at the root, at the top of the tree, or at an
+  // ancestor already known.
+  const chain: Element[] = [];
+  let above: PathInfo | undefined;
   let cur: Element | null = el;
   while (cur) {
-    parts.unshift(segment(ctx, cur));
+    above = ctx.paths.get(cur);
+    if (above !== undefined) break;
+    chain.push(cur);
     if (cur === ctx.root) break;
     cur = cur.parent instanceof Element ? cur.parent : null;
   }
-  return parts.join(' > ');
+  let info: PathInfo = above!;
+  for (let i = chain.length - 1; i >= 0; i--) {
+    const e = chain[i]!;
+    const depth = above === undefined ? 1 : above.depth + 1;
+    info = { depth, head: depth <= PATH_HEAD ? e : above!.head };
+    if (depth <= PATH_HEAD + PATH_TAIL + 1) info.path = above === undefined ? segment(ctx, e) : `${above.path!} > ${segment(ctx, e)}`;
+    ctx.paths.set(e, info);
+    above = info;
+  }
+  return info;
 }
 
 /**
@@ -257,7 +312,15 @@ function inlineText(ctx: Ctx, node: ChildNode, run: InlineRun): void {
     return;
   }
   if (!(node instanceof Element)) return;
-  if (isSkipped(node, ctx.root, ctx.profile)) return;
+  if (skippedHere(ctx, node)) {
+    // A table the page hides still shows what a browser moves out in front of it (0.2.52, T1 of Tek-958).
+    if (node.name === 'table') for (const f of hiddenTableFoster(ctx, node)) inlineText(ctx, f, run);
+    // So does a row group or a row it hides in a table read as inline text.
+    else if (LEVEL_CHILD_TAGS.has(node.name) && !ctx.hiddenParts.has(node) && closestTable(node) !== null) {
+      for (const f of fosterOf(ctx, node.children, LEVEL_CHILD_TAGS.get(node.name)!, true)) inlineText(ctx, f, run);
+    }
+    return;
+  }
   if (run.firstNode === null) run.firstNode = node;
   if (node.name === 'br') {
     run.text += ' ';
@@ -356,8 +419,8 @@ function walk(ctx: Ctx, el: Element): void {
 function walkNodes(ctx: Ctx, nodes: ChildNode[], container: Element): void {
   // A container: inline runs between block children become paragraphs; block children recurse.
   let run = newRun();
-  for (const child of nodes) {
-    if (child instanceof Element && isSkipped(child, ctx.root, ctx.profile)) continue;
+  for (const child of withFoster(ctx, nodes)) {
+    if (child instanceof Element && skippedHere(ctx, child)) continue;
     if (child instanceof Element && (BLOCK_TAGS.has(child.name) || isBlockAnchor(ctx, child) || (ctx.profile === 'starlight' && child.name === 'starlight-tabs'))) {
       flushRun(ctx, run, container);
       run = newRun();
@@ -441,8 +504,8 @@ function ownList(ctx: Ctx, li: Element): Element | null {
 function listItemsOf(ctx: Ctx, list: Element): Element[] {
   const out: Element[] = [];
   const visit = (nodes: ChildNode[]): void => {
-    for (const c of nodes) {
-      if (!(c instanceof Element) || isSkipped(c, ctx.root, ctx.profile)) continue;
+    for (const c of withFoster(ctx, nodes)) {
+      if (!(c instanceof Element) || skippedHere(ctx, c)) continue;
       if (c.name === 'li') out.push(c);
       else if (c.name !== 'ul' && c.name !== 'ol') visit(c.children);
     }
@@ -541,8 +604,8 @@ function handleListItem(ctx: Ctx, li: Element): void {
   const info = listInfo(ctx, li);
   let run = newRun();
   let ownFlushed = false;
-  for (const child of li.children) {
-    if (child instanceof Element && isSkipped(child, ctx.root, ctx.profile)) continue;
+  for (const child of withFoster(ctx, li.children)) {
+    if (child instanceof Element && skippedHere(ctx, child)) continue;
     const blockAnchor = child instanceof Element && isBlockAnchor(ctx, child) && !isParagraphOnlyAnchor(ctx, child);
     // An item with no text of its own that starts with a heading, code or a table carries its list context on that
     // first block, as the Markdown side does for the first child of an item (MP-06).
@@ -722,26 +785,91 @@ const ROW_GROUP_TAGS = new Set(['thead', 'tbody', 'tfoot']);
 const TABLE_CHILD_TAGS = new Set(['caption', 'colgroup', 'col', 'thead', 'tbody', 'tfoot', 'tr']);
 const GROUP_CHILD_TAGS = new Set(['thead', 'tbody', 'tfoot', 'tr']);
 const ROW_CHILD_TAGS = new Set(['td', 'th', 'tr']);
+// A column group holds its columns; anything else in it is moved in front of the table as well (0.2.52).
+const COLGROUP_CHILD_TAGS = new Set(['col']);
+// What each level below a table holds in place, by the level's name.
+const LEVEL_CHILD_TAGS = new Map<string, Set<string>>([['thead', GROUP_CHILD_TAGS], ['tbody', GROUP_CHILD_TAGS], ['tfoot', GROUP_CHILD_TAGS], ['tr', ROW_CHILD_TAGS], ['colgroup', COLGROUP_CHILD_TAGS]]);
 
 /** The content a browser renders in front of a table because it stands where the table model has no place for it:
  * non-whitespace text and elements directly inside the table, a row group or a row that are not part of the table
- * structure (0.2.51, F30 of the outside review of 2026-12-05). Elements isSkipped excludes are left out, as everywhere. */
-function fosterContent(ctx: Ctx, table: Element): ChildNode[] {
+ * structure (0.2.51, F30 of the outside review of 2026-12-05). Elements isSkipped excludes are left out, as everywhere.
+ * A row group or row the page hides is read through as well (0.2.52, T1 of Tek-958): what the browser moves out of it
+ * is no longer inside it, so a hidden <tbody> or <tr> hid that content up to 0.2.51 while a browser shows it. A cell
+ * under a hidden row group or row, or directly in a hidden table (`hidden`), stays in the table in a browser and is
+ * hidden with it; elsewhere a cell outside a row is still read as moved content, as in 0.2.51. */
+function fosterContent(ctx: Ctx, table: Element, hidden = false): ChildNode[] {
+  return fosterOf(ctx, table.children, TABLE_CHILD_TAGS, hidden);
+}
+
+/** fosterContent of the children of a table, a row group or a row: `allowed` is what that level holds in place, and
+ * `under` says the level is hidden, so a cell under it stays hidden with it. */
+function fosterOf(ctx: Ctx, nodes: ChildNode[], allowed: Set<string>, under: boolean): ChildNode[] {
   const out: ChildNode[] = [];
-  const scan = (nodes: ChildNode[], allowed: Set<string>): void => {
+  const scan = (nodes: ChildNode[], allowed: Set<string>, under: boolean): void => {
     for (const node of nodes) {
       if (node instanceof Text) {
         if (node.data.trim() !== '') out.push(node);
         continue;
       }
-      if (!(node instanceof Element) || isSkipped(node, ctx.root, ctx.profile)) continue;
-      if (!allowed.has(node.name)) out.push(node);
-      else if (ROW_GROUP_TAGS.has(node.name)) scan(node.children, GROUP_CHILD_TAGS);
-      else if (node.name === 'tr') scan(node.children, ROW_CHILD_TAGS);
+      if (!(node instanceof Element)) continue;
+      if (!allowed.has(node.name)) {
+        if (under && (node.name === 'td' || node.name === 'th')) continue;
+        if (node.name === 'table' && isSkipped(node, ctx.root, ctx.profile)) out.push(...hiddenTableFoster(ctx, node));
+        else if (!isSkipped(node, ctx.root, ctx.profile)) out.push(node);
+      } else if (ROW_GROUP_TAGS.has(node.name)) scan(node.children, GROUP_CHILD_TAGS, under || isSkipped(node, ctx.root, ctx.profile));
+      else if (node.name === 'tr') scan(node.children, ROW_CHILD_TAGS, under || isSkipped(node, ctx.root, ctx.profile));
+      else if (node.name === 'colgroup') scan(node.children, COLGROUP_CHILD_TAGS, under || isSkipped(node, ctx.root, ctx.profile));
     }
   };
-  scan(table.children, TABLE_CHILD_TAGS);
+  scan(nodes, allowed, under);
   return out;
+}
+
+// The parts of a table's structure. A browser that meets one inside content it moved out of a table puts it back into
+// that table (the start tag clears the stack back to the table), so inside what a hidden table shows they stay hidden.
+const TABLE_PART_TAGS = new Set(['caption', 'colgroup', 'col', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th']);
+
+/**
+ * What a browser shows of a table the page hides: the content it moves out in front of the table (foster parenting),
+ * which the table's own hidden or aria-hidden attribute or left-out role no longer covers (0.2.52, T1 of Tek-958). Up to
+ * 0.2.51 a hidden table hid it, on the HTML side and in a raw HTML block of the Markdown, while a browser shows it.
+ * The table parts inside that content are recorded in ctx.hiddenParts (a nested table keeps its own parts).
+ */
+function hiddenTableFoster(ctx: Ctx, table: Element): ChildNode[] {
+  const known = ctx.fosterOfHidden.get(table);
+  if (known !== undefined) return known;
+  const foster = fosterContent(ctx, table, true);
+  ctx.fosterOfHidden.set(table, foster);
+  const stack: ChildNode[] = [...foster];
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (!(node instanceof Element) || node.name === 'table') continue;
+    if (TABLE_PART_TAGS.has(node.name)) {
+      ctx.hiddenParts.add(node);
+      continue;
+    }
+    for (const c of node.children) stack.push(c);
+  }
+  return foster;
+}
+
+/** The nodes with every table the page hides replaced by what a browser shows of it (hiddenTableFoster); the same
+ * array when there is none. */
+function withFoster(ctx: Ctx, nodes: ChildNode[]): ChildNode[] {
+  const hiddenTable = (n: ChildNode): n is Element => n instanceof Element && n.name === 'table' && isSkipped(n, ctx.root, ctx.profile);
+  if (!nodes.some(hiddenTable)) return nodes;
+  const out: ChildNode[] = [];
+  const add = (n: ChildNode): void => {
+    if (hiddenTable(n)) for (const f of hiddenTableFoster(ctx, n)) add(f);
+    else out.push(n);
+  };
+  for (const n of nodes) add(n);
+  return out;
+}
+
+/** isSkipped, and a table part that stands inside content moved out of a hidden table (hiddenTableFoster). */
+function skippedHere(ctx: Ctx, el: Element): boolean {
+  return isSkipped(el, ctx.root, ctx.profile) || ctx.hiddenParts.has(el);
 }
 
 function handleTable(ctx: Ctx, table: Element): void {
@@ -966,7 +1094,7 @@ function blankStrayEnds(source: string): string {
 export function extractHtml(source: string, options: HtmlExtractOptions = {}): Extraction {
   const profile = options.profile ?? 'generic';
   if (profile !== 'generic' && profile !== 'starlight') throw new HtmlExtractError('Unknown HTML profile.');
-  const doc = parseDocument(options.fragment ? blankStrayEnds(source) : source, { withStartIndices: true, withEndIndices: true, decodeEntities: true });
+  const doc = parseHtmlDocument(options.fragment ? blankStrayEnds(source) : source, { withStartIndices: true, withEndIndices: true, decodeEntities: true });
   // Before any selector runs: the selector engine and the extraction below both recurse over the tree.
   const maxDepth = options.maxDepth ?? MAX_NESTING_DEPTH;
   const depth = nestingDepth(doc);
@@ -999,7 +1127,7 @@ export function extractHtml(source: string, options: HtmlExtractOptions = {}): E
     if (c === 10 || (c === 13 && source.charCodeAt(i + 1) !== 10)) lineStarts.push(i + 1);
   }
   if (profile === 'starlight') notes.push('Starlight profile: all associated tab panels are compared, including inactive panels; Expressive Code line boundaries and aside titles are retained.');
-  const ctx: Ctx = { profile, base, source, lineStarts, blocks: [], notes, root, listBase: 0, ordinals: new Map(), segments: new Map(), issues };
+  const ctx: Ctx = { profile, base, source, lineStarts, blocks: [], notes, root, listBase: 0, ordinals: new Map(), segments: new Map(), paths: new Map(), fosterOfHidden: new Map(), hiddenParts: new Set(), issues };
   // A selector that picks a heading, list item, table or pre keeps that block type, so the root goes
   // through handleBlock. Every other root is read as a container, a list included. Since 0.2.51 (F30 of the outside
   // review of 2026-12-05) handleBlock's list branch is the container walk as well, so a root list and a nested list

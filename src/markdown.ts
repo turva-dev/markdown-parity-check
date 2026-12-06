@@ -7,7 +7,8 @@ import type { Nodes, Parent, PhrasingContent, Root, RootContent, Table } from 'm
 import type { Construct, Extension, TokenizeContext } from 'micromark-util-types';
 import type { Block, Extraction, ExtractionIssue, Link, ListInfo } from './model.js';
 import { BLOCK_TAGS, extractHtml, HtmlDepthError, MAX_NESTING_DEPTH, opensExcludedSubtree } from './html.js';
-import { parseDocument, Parser } from 'htmlparser2';
+import { Parser } from 'htmlparser2';
+import { EndTagParser, parseHtmlDocument, SCOPE_BOUNDARY_TAGS, scopeIgnoresEndTag } from './endtag.js';
 import { Element, Text, type ChildNode } from 'domhandler';
 import { bareUserinfoSpansOf, movedUserinfoSpansOf, excerpt, extractNumbers, insideHiddenUrlPart, insideUserinfoSpan, LinkTargetError, looseNormalize, markBaseMaskedLinks, MAX_LINK_TARGET_CHARS, normalizeCode, resolveHref, shownField, shownNormalize, strictNormalize, userinfoSpansOf, type UserinfoSpan } from './normalize.js';
 
@@ -419,8 +420,9 @@ function push(ctx: Ctx, partial: Omit<Block, 'loose' | 'numbers' | 'location'>, 
   };
   // A visible raw <a href> left open by an earlier raw HTML block links the blocks inside it, the way the HTML side
   // gives every block of a block anchor the anchor's link with the block's own text; the outermost link comes first (MP-08).
-  for (let i = ctx.wrappers.length - 1; i >= 0; i--) {
-    const href = ctx.wrappers[i]!.href;
+  // The anchors are those of the elements a browser places the block in (placement).
+  for (const w of placement(ctx)) {
+    const href = w.href;
     if (href !== undefined) block.links.unshift({ text: strictNormalize(block.text), ...(block.shown !== undefined ? { shown: block.shown } : {}), rawHref: href, resolved: resolveHref(href, ctx.base) });
   }
   ctx.blocks.push(block);
@@ -604,8 +606,7 @@ function closeAbove(containers: ContainerScope[], length: number): void {
 
 // The elements that bound the scope an end tag such as </blockquote> or </li> searches in HTML ("has an element in
 // scope"): with one of them open inside the container, the browser ignores the container's end tag. The MathML and SVG
-// names bound it only inside math or svg; htmlparser2 gives the names in lower case.
-const SCOPE_BOUNDARY_TAGS = new Set(['applet', 'caption', 'html', 'table', 'td', 'th', 'marquee', 'object', 'template']);
+// names bound it only inside math or svg; htmlparser2 gives the names in lower case. SCOPE_BOUNDARY_TAGS is in endtag.ts.
 const MATH_SCOPE_TAGS = new Set(['mi', 'mo', 'mn', 'ms', 'mtext', 'annotation-xml']);
 const SVG_SCOPE_TAGS = new Set(['foreignobject', 'desc', 'title']);
 
@@ -710,7 +711,7 @@ function handleRawHtml(ctx: Ctx, value: string, line: number | undefined, listIt
  * list context, as on the HTML side (N-1).
  */
 function rawLeadsItem(value: string): boolean {
-  for (const node of parseDocument(value).children) {
+  for (const node of parseHtmlDocument(value).children) {
     if (node instanceof Text) {
       if (node.data.trim() !== '') return true;
       continue;
@@ -725,9 +726,47 @@ function rawLeadsItem(value: string): boolean {
   return false;
 }
 
-/** Whether a raw HTML wrapper from an earlier block that hides what it holds is still open. */
+/** Whether a raw HTML wrapper from an earlier block that hides what it holds is around a block written now (placement). */
 function hiddenWrapped(ctx: Ctx): boolean {
-  return ctx.wrappers.some((w) => w.covers);
+  return placement(ctx).some((w) => w.covers);
+}
+
+// The elements that put a browser's tree builder in table mode when they are the current node: content the table has
+// no place for is then moved out in front of the table (foster parenting). TABLE_INNER_TAGS are what stays inside.
+const TABLE_MODE_TAGS = new Set(['table', 'colgroup', 'tbody', 'thead', 'tfoot', 'tr']);
+const TABLE_INNER_TAGS = new Set(['caption', 'colgroup', 'col', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th', 'template', 'script', 'style']);
+
+/**
+ * The open elements a block written now sits in, the innermost first, as a browser places it (0.2.52, T1 of Tek-958).
+ * The raw HTML wrappers and the open Markdown containers make one stack (readEndTag). Each element's parent is the one
+ * below it, except where the one below is a table, a row group or a row and the element has no place there: a browser
+ * moves it, with what it then holds, in front of the last table, so its parent is the element below that table. A
+ * block written while a table, a row group or a row is the current node is moved the same way. Up to 0.2.51 every open
+ * wrapper counted, so "<table hidden>" hid every later Markdown block although a browser shows them in front of the
+ * table. A cell, a caption and the rest of TABLE_INNER_TAGS stay in the table and keep what it hides hidden.
+ */
+function placement(ctx: Ctx): Wrapper[] {
+  const stack: Wrapper[] = [];
+  let c = 0;
+  const open = ctx.containers;
+  // A container that began with i wrappers open sits between wrapper i - 1 and wrapper i; an ended one is gone.
+  for (let i = 0; i < ctx.wrappers.length; i++) {
+    for (; c < open.length && open[c]!.depth <= i; c++) if (!open[c]!.closed) stack.push({ name: open[c]!.end, covers: false });
+    stack.push(ctx.wrappers[i]!);
+  }
+  for (; c < open.length; c++) if (!open[c]!.closed) stack.push({ name: open[c]!.end, covers: false });
+  // lastTable[k]: the index of the last table at or below k, or -1.
+  const lastTable: number[] = [];
+  for (let k = 0; k < stack.length; k++) lastTable.push(stack[k]!.name.toLowerCase() === 'table' ? k : k > 0 ? lastTable[k - 1]! : -1);
+  const tableMode = (k: number): boolean => k >= 0 && lastTable[k]! >= 0 && TABLE_MODE_TAGS.has(stack[k]!.name.toLowerCase());
+  const out: Wrapper[] = [];
+  let i = stack.length - 1;
+  if (tableMode(i)) i = lastTable[i]! - 1;
+  while (i >= 0) {
+    out.push(stack[i]!);
+    i = tableMode(i - 1) && !TABLE_INNER_TAGS.has(stack[i]!.name.toLowerCase()) ? lastTable[i - 1]! - 1 : i - 1;
+  }
+  return out;
 }
 
 /**
@@ -743,7 +782,9 @@ function hiddenWrapped(ctx: Ctx): boolean {
  * around the block (0.2.51, F11 and the release fuzz): a closing tag that pops a wrapper ends every container that began
  * above it, and a </blockquote>, </ul>, </ol> or </li> goes through readEndTag, so it ends the container it reaches
  * together with every wrapper opened inside it, and it is ignored where an element bounds its scope. htmlparser2 alone
- * ignores such a tag when no wrapper has its name, and pops a wrapper of that name that sits below the container.
+ * ignores such a tag when no wrapper has its name, and pops a wrapper of that name that sits below the container. Any
+ * other end tag is ignored where an element that bounds its scope is open inside the wrapper of its name, as on the HTML
+ * side (0.2.52, O1 of Tek-958, scopeIgnoresEndTag).
  */
 function openWrappers(prefix: string, value: string, containers: ContainerScope[]): Wrapper[] {
   const stack: Wrapper[] = [];
@@ -768,7 +809,7 @@ function openWrappers(prefix: string, value: string, containers: ContainerScope[
     },
   }, { decodeEntities: true });
   parser.endTag = (name) => {
-    if (!tracking || !CONTAINER_END_TAGS.has(name)) return false;
+    if (!tracking || !CONTAINER_END_TAGS.has(name)) return scopeIgnoresEndTag(parser.openNames(), name);
     const hit = readEndTag(stack, containers, name);
     // A wrapper of that name is the element htmlparser2 pops as well.
     if (hit !== null && !hit.container) return false;
@@ -785,49 +826,42 @@ function openWrappers(prefix: string, value: string, containers: ContainerScope[
 }
 
 const CONTAINER_END_TAGS = new Set(['blockquote', 'ul', 'ol', 'li']);
+// The parts of a table's structure (visibleText).
+const TABLE_PART_TAGS = new Set(['caption', 'colgroup', 'col', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th']);
 
-/** htmlparser2's Parser, which shows each end tag to `endTag` first and skips it when that handled it (openWrappers). It
- * reads the name and pops elements through two members htmlparser2 keeps private, readTagName and popElement, so
- * package.json pins htmlparser2 to exactly 12.0.0 (an install never brings another version under it), and
- * test/review-1206-k10d.test.ts fails when either member stops working. */
-class EndTagParser extends Parser {
-  endTag: ((name: string) => boolean) | null = null;
-
-  override onclosetag(start: number, endIndex: number): void {
-    const name = (this as unknown as { readTagName(start: number, endIndex: number): string }).readTagName(start, endIndex).toLowerCase();
-    if (this.endTag !== null && this.endTag(name)) {
-      // What htmlparser2's own onclosetag does with its positions for a tag it ignores.
-      this.endIndex = endIndex;
-      this.startIndex = endIndex + 1;
-      return;
-    }
-    super.onclosetag(start, endIndex);
-  }
-
-  /** Pops open elements until `length()` is at most `depth`, the way a matched end tag pops them. */
-  popTo(depth: number, length: () => number): void {
-    const pop = this as unknown as { popElement(implied: boolean): void };
-    while (length() > depth) pop.popElement(true);
-  }
-}
 
 /** The text of an HTML fragment as a parser sees it, its text nodes joined with a space and not normalized: comments and
  * machinery elements excluded. */
 function visibleText(fragment: string): string {
   const parts: string[] = [];
-  const walk = (nodes: ChildNode[]): void => {
+  // The mode says where the nodes stand, read the way html.ts reads a table the page hides (0.2.52, T1 of Tek-958):
+  // 'open' anywhere else; 'table' in the structure of a hidden table, row group or row, where a cell or caption is
+  // hidden with the table and the rest is what a browser moves out in front of it; 'moved' inside such moved content,
+  // where a table part belongs back in the hidden table.
+  const walk = (nodes: ChildNode[], mode: 'open' | 'table' | 'moved' = 'open'): void => {
     for (const node of nodes) {
       if (node instanceof Text) parts.push(node.data);
       else if (node instanceof Element) {
+        const name = node.name.toLowerCase();
+        const hides = node.attribs['hidden'] !== undefined || node.attribs['aria-hidden'] === 'true' || opensExcludedSubtree(name, node.attribs);
+        if (name === 'table') {
+          walk(node.children, hides ? 'table' : 'open');
+          continue;
+        }
+        if (mode === 'moved' && TABLE_PART_TAGS.has(name)) continue;
+        if (TABLE_MODE_TAGS.has(name)) {
+          walk(node.children, mode === 'table' || hides ? 'table' : 'open');
+          continue;
+        }
+        if (mode === 'table' && TABLE_PART_TAGS.has(name)) continue;
         // The subtrees the HTML side leaves out (script, style, template, noscript, nav, form, dialog, a role such as
         // navigation and the rest of opensExcludedSubtree) are not text that was left unread (MP-04).
-        if (opensExcludedSubtree(node.name.toLowerCase(), node.attribs)) continue;
-        if (node.attribs['hidden'] !== undefined || node.attribs['aria-hidden'] === 'true') continue;
-        walk(node.children);
+        if (hides) continue;
+        walk(node.children, mode === 'open' ? 'open' : 'moved');
       }
     }
   };
-  walk(parseDocument(fragment).children);
+  walk(parseHtmlDocument(fragment).children);
   return parts.join(' ');
 }
 
