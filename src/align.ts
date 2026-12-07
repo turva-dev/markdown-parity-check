@@ -75,7 +75,8 @@ export interface AlignmentLimits {
   /** Upper bound on the similarity candidates kept for the greedy best-match pass. */
   maxSimilarityCandidates: number;
   /** Upper bound on token lookups in the similarity search, summed over every block pair it visits.
-   * Unbounded by default; the block pair limit already bounds it for the CLI. */
+   * Unbounded by default. The block pair limit bounds the number of pairs visited, and the input size caps bound the
+   * rest, but the work of one pair grows with its distinct tokens, so no limit bounds this work directly. */
   maxSimilarityWork: number;
 }
 

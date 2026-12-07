@@ -73,7 +73,7 @@ describe('n6: a base that hides user information', () => {
     assert.equal(r.findings.find((x) => x.code === 'LINK_TARGET_CHANGED')?.before, 'rel/x');
     assert.ok(!both(r).includes(SECRET));
   });
-  it('keeps the comparison: the two relative targets still differ', () => {
+  it('keeps the comparison: equal relative targets give no link finding', () => {
     const b = hiding[0]!;
     const r = run(source('a.html', '<main><p><a href="rel/x">L</a></p></main>', b), source('a.md', '[L](rel/x)\n', b), { mode: 'offline', strict: false });
     assert.equal(r.findings.filter((x) => x.code.startsWith('LINK_')).length, 0);

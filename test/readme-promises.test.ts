@@ -11,6 +11,7 @@ import { after, before, describe, it } from 'node:test';
 import { CliError, parseCliArgs } from '../src/cli.js';
 import * as core from '../src/core.js';
 import { FetchError, fetchUrl } from '../src/fetch.js';
+import { extractHtml } from '../src/html.js';
 import { MAX_RAW_WRAPPER_WORK } from '../src/markdown.js';
 import { run, RunError, type SourceInput } from '../src/run.js';
 import { CLI, ROOT } from './helpers.js';
@@ -213,5 +214,27 @@ describe('library claims', () => {
     );
     assert.match(README, /a value of 2 000 000 made the pairing step stop/);
     assert.match(SECURITY, /a limit of 2 000 000 made the pairing step stop/);
+  });
+});
+
+describe('README sentences about the explicit selector and code whitespace', () => {
+  const nav = '<body><nav><article><p>Menu</p></article></nav><p>Body</p></body>';
+  const fence = (code: string): string => '```\n' + code + '\n```\n';
+  it('an explicit selector compares the chosen element inside a left-out element, and the README says so', () => {
+    assert.match(README, /An explicit selector is the exception: the element that `--selector` or the `selector` option picks is compared in full, also when it sits inside a left-out or hidden element such as `nav`\./);
+    assert.deepEqual(extractHtml(nav).blocks.map((b) => b.text), ['Body']);
+    assert.deepEqual(extractHtml(nav, { selector: 'article' }).blocks.map((b) => b.text), ['Menu']);
+    assert.deepEqual(extractHtml('<body><div hidden><article><p>Secret</p></article></div></body>', { selector: 'article' }).blocks.map((b) => b.text), ['Secret']);
+  });
+  it('a left-out element inside the chosen element is still left out', () => {
+    assert.match(README, /A left-out or hidden element inside the chosen element is still left out\./);
+    assert.deepEqual(extractHtml('<body><article><nav><p>Menu</p></nav><p>Body</p></article></body>', { selector: 'article' }).blocks.map((b) => b.text), ['Body']);
+  });
+  it('a space inside a word is an error and a changed run of white space is a warning, and the README says so', () => {
+    assert.match(README, /A space added or removed inside a word, such as `a b` against `ab`, is not: it is an error, reported as a missing block and an added block\./);
+    assert.deepEqual(codes('<pre>ab</pre>', fence('a b')), ['BLOCK_MISSING:error', 'BLOCK_ADDED:error']);
+    assert.deepEqual(codes('<pre>a b</pre>', fence('ab')), ['BLOCK_MISSING:error', 'BLOCK_ADDED:error']);
+    assert.deepEqual(codes('<pre>a b</pre>', fence('a  b')), ['CODE_WHITESPACE_CHANGED:warning']);
+    assert.deepEqual(codes('<pre>a\tb</pre>', fence('a b')), ['CODE_WHITESPACE_CHANGED:warning']);
   });
 });

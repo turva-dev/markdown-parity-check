@@ -102,7 +102,9 @@ function documentedShown(f: Form, pos: Position): string | null {
   if (text && /[ \u3000]/.test(f.pwMid) && !(f.sep === '//' && !f.domain)) return 'white space in a password in running text';
   if (f.pwPrefix === '/' || f.pwPrefix === '1/') return 'password starts with / or digits and /';
   if (f.pwPrefix === ' ' || f.pwPrefix === '\u00a0' || f.pwPrefix === '\u3000' || f.pwPrefix === '\u2003') return 'space right after the colon';
-  // The text of a block has turned a tab into a space before anything is read.
+  // A tab right after the colon in running text is exempt here. Since 0.2.50 report text is masked before its white
+  // space is collapsed, so with a scheme the tab is masked now; the exemption is wider than the one shape the README
+  // shows (a scheme-less form with no path) and a leak of a tab after the colon in running text would not fail the oracle.
   if (f.pwPrefix === '\t' && text) return 'space right after the colon';
   // In running text the white space or invisible character at the start is dropped from the excerpt, so the word that
   // remains is the scheme-less one and the same limit holds with it.

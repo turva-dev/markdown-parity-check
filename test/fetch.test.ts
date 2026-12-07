@@ -32,7 +32,7 @@ describe('address policy (netguard)', () => {
     }
     for (const ip of ['2606:4700::6810:84e5', '2a00:1450:4001:80b::200e', '::ffff:93.184.216.34', '64:ff9b::5db8:d822', '2002:5db8:d822::1']) assert.equal(isPublicAddress(ip), true, ip);
   });
-  it('refuses local names and IP literals in URLs', () => {
+  it('refuses local names and non-public IP literals in URLs', () => {
     for (const h of ['localhost', 'foo.localhost', 'printer.local', 'db.internal', '127.0.0.1', '[::1]', '[::ffff:127.0.0.1]', '10.0.0.1']) {
       assert.throws(() => assertPublicHost(h), /not fetched/, h);
     }

@@ -185,9 +185,10 @@ export async function fetchRegistryVersion(registry: string, name: string, versi
   const url = `${base}/${encodedName}/${encodeURIComponent(version)}`;
   let res: Awaited<ReturnType<FetchLike>>;
   try {
-    // No redirect is followed and no compressed body is accepted (F60 and F62 of the outside review of 2026-12-05): a
-    // redirect could take the request to another host after the host check, and a compressed body grew in memory before
-    // the length check read it.
+    // No redirect is followed, and the request asks for an uncompressed body with accept-encoding identity (F60 and F62
+    // of the outside review of 2026-12-05): a redirect could take the request to another host after the host check, and
+    // a compressed body grew in memory before the length check read it. The answer's Content-Encoding is not tested
+    // here: the announced size is checked instead.
     res = await fetchFn(url, { headers: { accept: 'application/json', 'accept-encoding': 'identity' }, redirect: 'error', signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
   } catch (err) {
     throw new ReleaseCheckError(`Registry request failed for ${url}: ${(err as Error).message}`);

@@ -2,6 +2,16 @@
 
 Each section is the change list of one release. The release workflow uses the section of the released version as the GitHub release notes and stops the release when that section is missing.
 
+## 0.2.56 (2026-12-07)
+
+Documentation and comment fixes only. No behaviour changes, and no input passes or fails differently from 0.2.55.
+
+- README: the sentence about content that is hidden or sits inside a left-out element now names the exception that the code has always made. An explicit selector, the `--selector` option or the `selector` library option, compares the element it picks in full, also when that element sits inside a left-out or hidden element such as `nav`. A left-out or hidden element inside the chosen element is still left out.
+- README: the sentence about code that differs only in whitespace now says what the code does. A code block is a warning when collapsing each run of white space makes the two sides equal, as with indentation or a tab in place of a space. A space added or removed inside a word, such as `a b` against `ab`, is an error, reported as a missing block and an added block.
+- The comment on `maxSimilarityWork` in `src/align.ts` no longer says that the block pair limit bounds the work. That limit bounds the number of pairs visited, and the work of one pair grows with its distinct tokens, as the README already said. The comment in `tools/release-check.ts` says that the request asks for an uncompressed body and that the answer's Content-Encoding is not tested.
+- Test names and comments now match the code: the URL test in `test/fetch.test.ts` names non-public IP literals, the base URL control in `test/rerun-1122.test.ts` says that equal relative targets give no link finding, and the comment on the tab after the colon in `test/oracle-1123.test.ts` describes the order of masking since 0.2.50.
+- New tests in `test/readme-promises.test.ts` read the two README sentences above and compare them with the behaviour of the library.
+
 ## 0.2.55 (2026-12-07)
 
 Fixes for two of the five shapes that the README named under Limits of the method in 0.2.54 and for part of a third, for a number of ways in which 0.2.54 read `svg`, `math` and `noscript` unlike a browser, for some of the inputs that 0.2.53 read like a browser and 0.2.54 did not, and for one slow path, while some other paths became slower. Each shape fix has at least one regression test that fails on 0.2.54. The fixes change which inputs pass, in both directions: a small number of inputs that 0.2.54 read like a browser are now read differently, as the fuzz bullets below count. Some pages that 0.2.54 read are now rejected at the nesting depth limit, and a link target over 8192 UTF-16 code units in blocks that 0.2.54 skipped now stops the run. An element that the inline HTML of a Markdown paragraph leaves open, and a closing tag in a paragraph for an element that a raw HTML block opened, are still read as in 0.2.54.
