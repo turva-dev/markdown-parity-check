@@ -1,7 +1,7 @@
 // HTML main-content extraction into the shared block model. Uses htmlparser2 (parsing) and css-select
 // (selectors). No JavaScript is executed; dynamic pages are compared as served.
 
-import { parseHtmlDocument, ParseDepthStop } from './endtag.js';
+import { FOREIGN_NODES, parseHtmlDocument, ParseDepthStop } from './endtag.js';
 import { selectAll, selectOne } from 'css-select';
 import { Element, Text, type AnyNode, type ChildNode, type Document, type ParentNode } from 'domhandler';
 import type { Block, Extraction, ExtractionIssue, Link, ListInfo } from './model.js';
@@ -100,6 +100,12 @@ export function opensExcludedSubtree(name: string, attribs: Record<string, strin
   return hasSkippedRole(attribs['role']);
 }
 export const BLOCK_TAGS = new Set(['address', 'article', 'aside', 'blockquote', 'details', 'summary', 'dd', 'dl', 'dt', 'div', 'fieldset', 'figcaption', 'figure', 'footer', 'header', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hgroup', 'hr', 'li', 'main', 'ol', 'p', 'pre', 'section', 'table', 'ul', 'body', 'html', 'center', 'tr', 'td', 'th', 'thead', 'tbody', 'tfoot', 'caption']);
+/** Whether an element is a block of the extraction. A tr, td, th, caption or row group in svg or math is none (0.2.55):
+ * a browser reads it as an element of that namespace, which is no part of a table and no block, so its text stays in the
+ * run around it. */
+export function isBlockEl(el: Element): boolean {
+  return BLOCK_TAGS.has(el.name) && !(TABLE_PART_TAGS.has(el.name) && FOREIGN_NODES.has(el));
+}
 const HEADING_RE = /^h([1-6])$/;
 
 interface Ctx {
@@ -319,7 +325,7 @@ function inlineText(ctx: Ctx, node: ChildNode, run: InlineRun): void {
     // A table the page hides still shows what a browser moves out in front of it (0.2.52, T1 of Tek-958).
     if (node.name === 'table') for (const f of hiddenTableFoster(ctx, node)) inlineText(ctx, f, run);
     // So does a row group or a row it hides in a table read as inline text.
-    else if (LEVEL_CHILD_TAGS.has(node.name) && !ctx.hiddenParts.has(node) && closestTable(node) !== null) {
+    else if (LEVEL_CHILD_TAGS.has(node.name) && !FOREIGN_NODES.has(node) && !ctx.hiddenParts.has(node) && closestTable(node) !== null) {
       for (const f of fosterOf(ctx, node.children, LEVEL_CHILD_TAGS.get(node.name)!, true)) inlineText(ctx, f, run);
     }
     return;
@@ -351,9 +357,9 @@ function inlineText(ctx: Ctx, node: ChildNode, run: InlineRun): void {
     run.text += inner.text;
     return;
   }
-  if (BLOCK_TAGS.has(node.name)) run.text += ' ';
+  if (isBlockEl(node)) run.text += ' ';
   for (const child of node.children) inlineText(ctx, child, run);
-  if (BLOCK_TAGS.has(node.name)) run.text += ' ';
+  if (isBlockEl(node)) run.text += ' ';
 }
 
 function pushBlock(ctx: Ctx, partial: Omit<Block, 'loose' | 'numbers' | 'location'>, node: AnyNode, pathEl: Element): void {
@@ -384,11 +390,11 @@ function flushRun(ctx: Ctx, run: InlineRun, container: Element, type: 'paragraph
 function isBlockAnchor(ctx: Ctx, el: Element): boolean {
   if (el.name !== 'a' || el.attribs['href'] === undefined) return false;
   if (isSkipped(el, ctx.root, ctx.profile)) return false;
-  return el.children.some((c) => c instanceof Element && BLOCK_TAGS.has(c.name) && !SKIP_TAGS.has(c.name) && !isSkipped(c, ctx.root, ctx.profile));
+  return el.children.some((c) => c instanceof Element && isBlockEl(c) && !SKIP_TAGS.has(c.name) && !isSkipped(c, ctx.root, ctx.profile));
 }
 
 function hasBlockChild(ctx: Ctx, el: Element): boolean {
-  return el.children.some((c) => c instanceof Element && ((BLOCK_TAGS.has(c.name) && !SKIP_TAGS.has(c.name)) || isBlockAnchor(ctx, c)));
+  return el.children.some((c) => c instanceof Element && ((isBlockEl(c) && !SKIP_TAGS.has(c.name)) || isBlockAnchor(ctx, c)));
 }
 
 /** Walks the children of a block anchor as blocks, then records the anchor's link on every block that came out of
@@ -424,7 +430,7 @@ function walkNodes(ctx: Ctx, nodes: ChildNode[], container: Element): void {
   let run = newRun();
   for (const child of withFoster(ctx, nodes)) {
     if (child instanceof Element && skippedHere(ctx, child)) continue;
-    if (child instanceof Element && (BLOCK_TAGS.has(child.name) || isBlockAnchor(ctx, child) || (ctx.profile === 'starlight' && child.name === 'starlight-tabs'))) {
+    if (child instanceof Element && (isBlockEl(child) || isBlockAnchor(ctx, child) || (ctx.profile === 'starlight' && child.name === 'starlight-tabs'))) {
       flushRun(ctx, run, container);
       run = newRun();
       handleBlock(ctx, child);
@@ -613,7 +619,7 @@ function handleListItem(ctx: Ctx, li: Element): void {
     // An item with no text of its own that starts with a heading, code or a table carries its list context on that
     // first block, as the Markdown side does for the first child of an item (MP-06).
     let leading = false;
-    if (child instanceof Element && (BLOCK_TAGS.has(child.name) || blockAnchor || (ctx.profile === 'starlight' && child.name === 'starlight-tabs'))) {
+    if (child instanceof Element && (isBlockEl(child) || blockAnchor || (ctx.profile === 'starlight' && child.name === 'starlight-tabs'))) {
       if (!ownFlushed && child.name === 'p' && !hasBlockChild(ctx, child) && strictNormalize(run.text) === '') {
         for (const c of child.children) inlineText(ctx, c, run);
         if (run.firstNode === null) run.firstNode = child;
@@ -847,7 +853,9 @@ function hiddenTableFoster(ctx: Ctx, table: Element): ChildNode[] {
   while (stack.length > 0) {
     const node = stack.pop()!;
     if (!(node instanceof Element) || node.name === 'table') continue;
-    if (TABLE_PART_TAGS.has(node.name)) {
+    // A tr, td or caption in math is an element of that namespace and no part of the table (0.2.55): what it holds is
+    // read as the content around it, which the browser shows.
+    if (TABLE_PART_TAGS.has(node.name) && !FOREIGN_NODES.has(node)) {
       ctx.hiddenParts.add(node);
       continue;
     }
@@ -899,7 +907,7 @@ function handleTable(ctx: Ctx, table: Element): void {
   // A row inside a foster-parented element was read with that element above and is not a row of this table.
   const fosterSet = new Set<ChildNode>(foster);
   const underFoster = (tr: Element): boolean => ancestor(tr, (p) => fosterSet.has(p)) !== null;
-  const rows = selectAll('tr', table).filter((tr) => closestTable(tr) === table && shown(tr) && !underFoster(tr));
+  const rows = selectAll('tr', table).filter((tr) => !FOREIGN_NODES.has(tr) && closestTable(tr) === table && shown(tr) && !underFoster(tr));
   // A rowspan or colspan moves a cell's value into a column a plain row/column reading does not predict, so the
   // table body is not compared, the way a footnote's content is not: the block is still pushed, so it keeps
   // aligning with its Markdown counterpart instead of showing up as a missing and an added block, but compare.ts
@@ -1109,7 +1117,7 @@ export function extractHtml(source: string, options: HtmlExtractOptions = {}): E
   // that depth; one nested less deep is read whole and reported exactly.
   let doc: Document;
   try {
-    doc = parseHtmlDocument(options.fragment ? blankStrayEnds(source) : source, { withStartIndices: true, withEndIndices: true, decodeEntities: true }, options.fragment !== true, maxDepth + 8, options.fragment !== true || options.dropStrayParts === true, maxDepth + DEPTH_STOP_MARGIN);
+    doc = parseHtmlDocument(options.fragment ? blankStrayEnds(source) : source, { withStartIndices: true, withEndIndices: true, decodeEntities: true }, options.fragment !== true, maxDepth + 8, options.fragment !== true || options.dropStrayParts === true, maxDepth + DEPTH_STOP_MARGIN, maxDepth);
   } catch (err) {
     if (err instanceof ParseDepthStop) throw new HtmlDepthError(err.depth, maxDepth, true);
     throw err;

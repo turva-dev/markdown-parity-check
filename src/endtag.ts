@@ -45,6 +45,20 @@ interface Open {
   marker: boolean;
   /** htmlparser2 has pushed its name and the handler has not opened it yet (between emitOpenTag and endOpenTag). */
   pending?: boolean;
+  /** The handler pushed a MathML foreign context for it (an mglyph or malignmark in a MathML text integration point),
+   * which it takes off again when the element is popped. */
+  context?: boolean;
+  /** An svg opened directly in a MathML element, or a math directly in an SVG element, with no integration point between:
+   * a browser makes it an element of the namespace around it, where this parser reads it as a namespace of its own. */
+  mixed?: boolean;
+  /** The namespace a browser gives it (1 SVG, 2 MathML, 0 HTML), which differs from `ns` inside a `mixed` element: there
+   * every element is in the namespace around, whatever its name, up to an integration point of that namespace. */
+  bns?: number;
+  /** It is an integration point in the namespace a browser gives it. */
+  bpoint?: boolean;
+  /** Its name in browserNames, kept once it is read: it depends only on the element and the one it stands in, which stay
+   * as they are while it is open. */
+  bname?: string;
 }
 
 /** An entry of the list of active formatting elements: the start tag a browser opens again, and the element it opened
@@ -108,6 +122,13 @@ export class EndTagParser extends Parser {
    * (checkDepth). Off unless the caller sets it. */
   stopDepth = Number.POSITIVE_INFINITY;
 
+  /** The caller's depth limit itself (0.2.55). Where a reconstruction of the active formatting elements is cut by
+   * depthCap, the tree is already deeper than the limit; if checkDepth proves that no later step can make it shallower
+   * than the limit, the parse stops there (ParseDepthStop) instead of cutting the same reconstruction at every later
+   * start tag, which made "<p><b i=1>t<p><b i=2>t" and the like take time in proportion to the input times the limit.
+   * Off unless the caller sets it. */
+  cutStopDepth = Number.POSITIVE_INFINITY;
+
   private tree: TreeOps | null;
   private readonly opens: Open[] = [];
   private afe: Item[] = [];
@@ -126,6 +147,13 @@ export class EndTagParser extends Parser {
   // The open p elements, and the open svg and math elements, on htmlparser2's stack (counted).
   private pOpen = 0;
   private foreignRoots = 0;
+  /** How many open elements are `mixed` (Open.mixed), so that the rules that read them skip their stack walk when none is. */
+  private mixedRoots = 0;
+  /** Counts every change of the stack of open elements, so that browserNames and the stray table part rule can reuse
+   * what they read while the stack stays as it is: a run of ignored table parts in an integration point deep in svg or
+   * math read the whole stack for each tag (check round 10 of 0.2.55). */
+  private stackVersion = 0;
+  private namesMemo: { version: number; length: number; names: string[]; stray?: boolean } | null = null;
 
   constructor(cbs: ConstructorParameters<typeof Parser>[0], options?: ParserOptions, tree?: TreeOps) {
     super(cbs, options);
@@ -137,7 +165,10 @@ export class EndTagParser extends Parser {
       this.popsInCall++;
       this.counted(self.stack[0], -1);
       const open = this.opens.shift();
+      this.stackVersion++;
       popElement(implied);
+      if (open?.context === true) self.foreignContext.shift();
+      if (open?.mixed === true) this.mixedRoots--;
       if (open !== undefined) this.closed(open);
     };
     const emitOpenTag = self.emitOpenTag.bind(this);
@@ -145,10 +176,15 @@ export class EndTagParser extends Parser {
       const before = self.stack.length;
       this.popsInCall = 0;
       emitOpenTag(name);
+      this.stackVersion++;
       if (self.stack.length === before - this.popsInCall + 1 && self.stack[0] === name) {
         const fc = self.foreignContext;
         const root = name === 'svg' || name === 'math';
         const point = INTEGRATION_NAMES.has(name);
+        // An mglyph or malignmark in a MathML text integration point is a MathML element in a browser, and what it holds
+        // is foreign content, where htmlparser2 reads both as HTML (check round 10 of 0.2.55).
+        const glyph = this.mathGlyph(name);
+        if (glyph) fc.unshift(2);
         // htmlparser2 pushed a context for svg, math and every integration point name; the namespace is the one around.
         const ns = name === 'svg' ? 1 : name === 'math' ? 2 : (point ? fc[1] : fc[0]) ?? 0;
         if (point) {
@@ -159,7 +195,16 @@ export class EndTagParser extends Parser {
           else if (ns === 2 && !MATH_TEXT_POINTS.has(name)) fc[0] = 2;
         }
         const foreign = root || ns !== 0;
-        this.opens.unshift({ name, attribs: {}, node: null, foreign, ns: foreign ? ns : 0, entry: null, marker: false, pending: true });
+        // The namespace a browser gives the element, from the one its parent gives what it holds (check round 10 of 0.2.55).
+        const parent = this.opens[0] === PLACEHOLDER_OPEN ? this.opens[1] : this.opens[0];
+        const around = parent === undefined || this.bnsOf(parent) === 0 || this.bpointOf(parent) ? 0 : this.bnsOf(parent);
+        // An mglyph or malignmark is MathML in a MathML text integration point as a browser has it.
+        const bglyph = around === 0 && (name === 'mglyph' || name === 'malignmark') && parent !== undefined && this.bnsOf(parent) === 2 && MATH_TEXT_POINTS.has(parent.name);
+        const bns = around === 0 ? (name === 'svg' ? 1 : name === 'math' || bglyph ? 2 : 0) : around === 2 && name === 'svg' && parent!.name === 'annotation-xml' ? 1 : around;
+        const bpoint = bns === 1 ? SVG_POINTS.has(name) : bns === 2 ? MATH_TEXT_POINTS.has(name) : false;
+        const mixed = root && bns !== ns ? true : undefined;
+        if (mixed) this.mixedRoots++;
+        this.opens.unshift({ name, attribs: {}, node: null, foreign, ns: foreign ? ns : 0, entry: null, marker: false, pending: true, context: glyph || undefined, mixed, bns, bpoint });
         this.counted(name, 1);
       }
     };
@@ -171,14 +216,17 @@ export class EndTagParser extends Parser {
       const fresh = open !== undefined && open.pending === true && open.name === name && self.stack[0] === name;
       endOpenTag(implied);
       if (fresh) {
+        this.stackVersion++;
         open.pending = false;
         open.attribs = attribs;
         open.node = this.tree !== null ? this.tree.opened() : null;
+        if (open.foreign && typeof open.node === 'object' && open.node !== null) FOREIGN_NODES.add(open.node);
         if (name === 'annotation-xml' && open.ns === 2 && HTML_ENCODINGS.has((attribs['encoding'] ?? '').toLowerCase()) && self.stack[0] === name) {
           self.foreignContext[0] = 0;
         }
+        if (name === 'annotation-xml' && open.bns === 2) open.bpoint = HTML_ENCODINGS.has((attribs['encoding'] ?? '').toLowerCase());
         this.inserted(open);
-        if (this.opens.length > this.stopDepth && (this.opens.length & 63) === 0) this.checkDepth();
+        if (this.opens.length > this.stopDepth && (this.opens.length & 63) === 0) this.checkDepth(this.stopDepth);
         if (this.formInTable && name === 'form' && self.stack[0] === 'form') {
           this.formInTable = false;
           self.popElement(true);
@@ -217,6 +265,31 @@ export class EndTagParser extends Parser {
     super.ontextentity(cp, endIndex);
   }
 
+  override onselfclosingtag(endIndex: number): void {
+    const open = this.opens[0];
+    if (this.tableStarts && open !== undefined && open !== PLACEHOLDER_OPEN && open.pending === true) {
+      // A browser acknowledges the self-closing slash of an element it inserts in svg or math, an integration point such
+      // as title, mi or an annotation-xml with an HTML encoding included, and ignores it on an HTML element. htmlparser2
+      // reads the slash by the context inside the element, so it kept "<svg><mi><title/>" open, and with svg and math open
+      // inside each other it can read the namespace of the element itself wrong (check round 10 of 0.2.55).
+      const mixed = this.mixedForeign();
+      const browserForeign = mixed ? this.bnsOf(open) !== 0 : open.foreign && (open.ns ?? 0) !== 0;
+      const parserForeign = this.isInForeignContext();
+      if (browserForeign && !parserForeign) {
+        const self = this as unknown as Internals;
+        this.endIndex = endIndex;
+        self.closeCurrentTag(false);
+        this.startIndex = endIndex + 1;
+        return;
+      }
+      if (mixed && !browserForeign && parserForeign) {
+        this.onopentagend(endIndex);
+        return;
+      }
+    }
+    super.onselfclosingtag(endIndex);
+  }
+
   override onopentagname(start: number, endIndex: number): void {
     const self = this as unknown as Internals;
     const name = self.readTagName(start, endIndex).toLowerCase();
@@ -232,9 +305,12 @@ export class EndTagParser extends Parser {
       // A browser leaves svg or math for this start tag (an HTML element such as div, p, b or table), up to the nearest
       // HTML element or integration point, and reads the tag there.
       this.endIndex = endIndex;
-      while (this.opens.length > 0 && this.isInForeignContext()) self.popElement(true);
+      if (this.mixedForeign()) {
+        // With svg and math open inside each other, by the namespaces a browser gives them (check round 10 of 0.2.55).
+        for (let n = this.browserForeignTop(); n > 0; n--) self.popElement(true);
+      } else while (this.opens.length > 0 && this.isInForeignContext()) self.popElement(true);
     }
-    if (this.dropStrayParts && strayTablePart(self.stack, name)) {
+    if (this.dropStrayParts && !this.inForeign() && this.strayPart(name)) {
       // What htmlparser2 does with a second <form>: with no tag name read, the attributes, the end of the tag and a
       // self-closing slash are dropped with it, and what the tag held goes to the element around it.
       this.endIndex = endIndex;
@@ -256,17 +332,19 @@ export class EndTagParser extends Parser {
         if (n === 'form') at.push(i);
       });
       for (const i of at) self.stack[i] = HIDDEN_FORM;
+      this.stackVersion++;
       try {
         this.onopentagname(start, endIndex);
       } finally {
         for (let i = 0; i < self.stack.length; i++) if (self.stack[i] === HIDDEN_FORM) self.stack[i] = 'form';
+        this.stackVersion++;
       }
       return;
     }
-    const foreign = this.isInForeignContext();
+    const foreign = this.inForeign() || this.mathGlyph(name);
     this.formInTable = false;
     if (!foreign && (name === 'select' || name === 'input')) {
-      const at = selectInScope(self.stack);
+      const at = selectInScope(self.stack, (i) => this.foreignAt(i));
       if (at !== null) {
         // The select parser of current browsers (0.2.54): a select start tag with a select in scope ends that select and
         // is dropped, and an input start tag ends it and opens after it. Up to 0.2.53 htmlparser2 opened the new select
@@ -282,8 +360,14 @@ export class EndTagParser extends Parser {
       const mode = tableModeAt(self.stack, 0)?.mode;
       this.formInTable = mode === 'table' || mode === 'group' || mode === 'row';
     }
-    const pops = foreign ? null : TABLE_START_TAGS.has(name) ? tableStartPops(self.stack, name, this.quirks) : null;
-    let own = pops !== null || (!foreign && FORM_CONTROL_TAGS.has(name)) || (!foreign && this.containerInnermost !== null && this.containerInnermost());
+    // The table rules read the names a browser gives the open elements in svg and math (browserNames): an element named
+    // template or table there is not one, and with svg and math open inside each other the parser may hold an integration
+    // point in the wrong namespace (check rounds 9 and 10 of 0.2.55).
+    const pops = foreign || !TABLE_START_TAGS.has(name) ? null : tableStartPops(this.foreignRoots > 0 ? this.browserNames(self.stack) : self.stack, name, this.quirks);
+    // In svg or math no start tag closes an element the way htmlparser2's table and list rules do (0.2.55): a td after a
+    // td, a tr after a tr and an a after an a nest there, as a browser reads them, so the placeholder below stands on top
+    // for every start tag read in foreign content.
+    let own = pops !== null || foreign || FORM_CONTROL_TAGS.has(name) || (this.containerInnermost !== null && this.containerInnermost());
     if (pops !== null) {
       this.endIndex = endIndex;
       for (let i = 0; i < pops; i++) self.popElement(true);
@@ -314,6 +398,7 @@ export class EndTagParser extends Parser {
       // innermost li); the browser's rule above has already done what the browser does, so a placeholder stands on top
       // of the stack while htmlparser2 reads the tag, and is taken out after.
       self.stack.unshift(PLACEHOLDER);
+      this.stackVersion++;
       this.opens.unshift(PLACEHOLDER_OPEN);
       try {
         super.onopentagname(start, endIndex);
@@ -322,6 +407,7 @@ export class EndTagParser extends Parser {
         if (at !== -1) {
           self.stack.splice(at, 1);
           this.opens.splice(at, 1);
+          this.stackVersion++;
         }
       }
       return;
@@ -331,12 +417,46 @@ export class EndTagParser extends Parser {
 
   override onclosetag(start: number, endIndex: number): void {
     const self = this as unknown as Internals;
-    const name = self.readTagName(start, endIndex).toLowerCase();
+    // htmlparser2 gives an SVG element its mixed-case name (foreignObject, clipPath), and keeps it on the stack so. A
+    // browser gives the end tag that name only while the current node is in SVG, and then it closes the element, as in
+    // "<svg><foreignObject><b></b></foreignObject>"; with any other current node the end tag keeps its lower-case name and
+    // passes the SVG element by, as in "<svg><foreignObject><math></foreignObject>", while an element a browser has in
+    // MathML or HTML under that mixed-case name (svg and math open inside each other) has a lower-case name there and is
+    // closed by it. Up to 0.2.54 the end tag was read in lower case, found no open element and was ignored (check round 10
+    // of 0.2.55).
+    const read = self.readTagName(start, endIndex);
+    const lower = read.toLowerCase();
+    let name = lower;
+    // Only the SVG names htmlparser2 writes in mixed case can stand on the stack under another case, so other end tags
+    // skip the search, which read the whole stack for each stray end tag deep in a page (check round 13 of 0.2.55).
+    const at = this.foreignRoots > 0 && SVG_MIXED_CASE_NAMES.has(lower) ? self.stack.findIndex((n) => n !== lower && n.toLowerCase() === lower) : -1;
+    if (at !== -1) {
+      const svgCurrent = this.opens.length > 0 && this.foreignAt(0) === 1;
+      if (svgCurrent === (this.foreignAt(at) === 1)) name = self.stack[at]!;
+    }
     if (!this.tableStarts) {
       this.closeTag(name, start, endIndex);
       return;
     }
-    const implied = impliedEndPops(self.stack, name);
+    if ((name === 'p' || name === 'br') && this.inForeign()) {
+      // A browser leaves svg or math for a </p> or </br> end tag, up to the nearest HTML element or integration point, and
+      // reads the tag there (0.2.55): in "<table hidden><math></p><td>a" the cell goes into the hidden table. With svg and
+      // math open inside each other it reads them by the namespaces a browser gives them: "<svg><math></br>" leaves both,
+      // and "<svg><math><foreignObject></br>" stays in the foreignObject, an SVG integration point there (check round 10).
+      this.endIndex = endIndex;
+      if (this.mixedForeign()) {
+        for (let n = this.browserForeignTop(); n > 0; n--) self.popElement(true);
+      } else while (this.opens.length > 0 && this.isInForeignContext()) self.popElement(true);
+    }
+    if (name === 'template' && this.foreignRoots > 0 && this.opens.length > 0 && this.foreignAt(0) === 0 && !this.opens.some((o, i) => o.name === 'template' && this.foreignAt(i) === 0)) {
+      // With an HTML element as the current node a </template> is read by the HTML rules, and with no HTML template open
+      // it is ignored: an element named template in svg or math is not one, as in "<math><template><mtext><p></template>"
+      // (check round 10 of 0.2.55). htmlparser2 closed it. With an element of svg or math as the current node, an
+      // integration point such as mo included, the end tag closes the nearest foreign element of its name, as before.
+      this.ignoreEnd(endIndex);
+      return;
+    }
+    const implied = impliedEndPops(self.stack, name, this.foreignRoots > 0 ? (i) => this.foreignAt(i) : undefined);
     if (implied !== null) {
       this.endIndex = endIndex;
       for (let i = 0; i < implied; i++) self.popElement(true);
@@ -349,7 +469,10 @@ export class EndTagParser extends Parser {
       return;
     }
     const foreign = this.foreignRoots > 0;
-    if (!foreign && FORMATTING_TAGS.has(name)) {
+    // With svg or math open the adoption agency runs too where the formatting element and every element open inside it
+    // are HTML ones, as in "<svg><desc><b><p></b>": it stands in an integration point and moves nothing out of it (check
+    // round 10 of 0.2.55; up to 0.2.54 the end tag was read as "any other end tag" and ignored there).
+    if (FORMATTING_TAGS.has(name) && (!foreign || this.htmlUpTo(name))) {
       this.endIndex = endIndex;
       if (this.adoption(name)) {
         this.startIndex = endIndex + 1;
@@ -422,7 +545,7 @@ export class EndTagParser extends Parser {
    * removes an element, so the depth of the outermost such element (or of the current node when there is none) stays
    * a lower bound of the finished tree's depth.
    */
-  private checkDepth(): void {
+  private checkDepth(limit: number): void {
     let at = this.opens.length - 1;
     while (at > 0 && this.opens[at]!.entry === null) at--;
     if (this.opens[at]!.entry === null) at = 0;
@@ -449,7 +572,7 @@ export class EndTagParser extends Parser {
       } else tail++;
     }
     depth += (special > 0 ? special - 1 : 0) + tail;
-    if (depth > this.stopDepth) throw new ParseDepthStop(depth);
+    if (depth > limit) throw new ParseDepthStop(depth);
   }
 
   /** Whether an end tag read with svg or math open reaches the HTML rules (0.2.54): the browser's foreign content rule
@@ -462,6 +585,18 @@ export class EndTagParser extends Parser {
       if (o.name === name) return false;
     }
     return false;
+  }
+
+  /** Whether an element named `name` is open with only HTML elements, itself included, from it to the current node, or
+   * the list of active formatting elements holds an entry of that name whose element is no longer open, which the
+   * adoption agency only takes off the list, as in "<svg><desc><p><b><p></b>". */
+  private htmlUpTo(name: string): boolean {
+    for (let i = 0; i < this.opens.length; i++) {
+      if (this.foreignAt(i) !== 0) break;
+      if (this.opens[i]!.name === name) return true;
+    }
+    const entry = this.lastEntry(name);
+    return entry !== null && entry.open === null;
   }
 
   /** Whether svg or math is open anywhere on the stack. */
@@ -501,6 +636,7 @@ export class EndTagParser extends Parser {
         for (let i = from - 1; i >= 0; i--) inner.push(this.opens[i]!.node);
         this.tree.detached(node!.node, inner);
       }
+      this.dropContext(from);
       this.opens.splice(from, 1);
       self.stack.splice(from, 1);
       this.restack();
@@ -520,10 +656,27 @@ export class EndTagParser extends Parser {
     return (this as unknown as Internals).stack;
   }
 
-  /** The namespace of the open element at `i` of openNames(): 1 SVG, 2 MathML, 0 HTML. */
+  /** The namespace of the open element at `i` of openNames(): 1 SVG, 2 MathML, 0 HTML. While svg and math are open
+   * inside each other it is the namespace a browser gives the element (Open.bns, check round 10 of 0.2.55). */
   foreignAt(i: number): number {
     const open = this.opens[i];
-    return open?.foreign === true ? open.ns ?? 0 : 0;
+    if (open === undefined) return 0;
+    if (this.mixedRoots > 0) return this.bnsOf(open);
+    return open.foreign ? open.ns ?? 0 : 0;
+  }
+
+  /** The namespace a browser gives `open`: Open.bns, or for an entry without one (a placeholder, an element opened again
+   * for the list of active formatting elements) the parser's own. */
+  private bnsOf(open: Open): number {
+    if (open.bns !== undefined) return open.bns;
+    return open.foreign ? open.ns ?? 0 : 0;
+  }
+
+  /** Whether `open` is an integration point in the namespace a browser gives it. */
+  private bpointOf(open: Open): boolean {
+    if (open.bpoint !== undefined) return open.bpoint;
+    const ns = this.bnsOf(open);
+    return ns !== 0 && foreignSpecial(open.name, ns);
   }
 
   /** Set by the Markdown extractor: whether a Markdown container is the current node, opened after the innermost element
@@ -538,6 +691,10 @@ export class EndTagParser extends Parser {
   /** Set by the Markdown extractor: how many elements of the stack were open when the outermost open Markdown container
    * that began inside the element at `index` (the outermost 0) began. */
   liftDepth: ((index: number) => number) | null = null;
+
+  /** Set by the Markdown extractor: how many open Markdown containers began inside the element at `index` (the outermost
+   * 0), each of them a special element in a browser (0.2.55). */
+  containersBeyond: ((index: number) => number) | null = null;
 
   /** Pops open elements until `length()` is at most `depth`, the way a matched end tag pops them. */
   popTo(depth: number, length: () => number): void {
@@ -633,7 +790,9 @@ export class EndTagParser extends Parser {
     if (!this.tableStarts || this.afe.length === 0) return;
     const self = this as unknown as Internals;
     const current = self.stack[0];
-    if (current === undefined || RAW_TEXT_TAGS.has(current) || this.isInForeignContext()) return;
+    // An SVG title is an integration point, not the raw text element of HTML: text in it reconstructs the formatting
+    // elements, as in "<svg><desc><mo><b></mo></desc><title>x" (check round 10 of 0.2.55).
+    if (current === undefined || (RAW_TEXT_TAGS.has(current) && this.foreignAt(0) === 0) || this.inForeign()) return;
     if (TABLE_MODE_TAGS.has(current) && !NON_SPACE.test(data)) return;
     this.reconstruct();
   }
@@ -672,6 +831,13 @@ export class EndTagParser extends Parser {
     if (afe.length === 0) return;
     const last = afe[afe.length - 1]!;
     if (last === MARKER || last.open !== null) return;
+    // With the budget spent no clone is opened, so the scan back to the first entry without an open element would only
+    // cost time in proportion to the list for every start tag after it (0.2.55): 200 000 "<p><b i=1>t" at a limit of
+    // 100 000 took 90 s. The cut is judged where the loop below would have judged it.
+    if (this.clonesLeft <= 0) {
+      if (this.opens.length > this.depthCap && this.cutStopDepth !== Number.POSITIVE_INFINITY) this.checkDepth(this.cutStopDepth);
+      return;
+    }
     let i = afe.length - 1;
     while (i > 0) {
       const prev = afe[i - 1]!;
@@ -680,13 +846,18 @@ export class EndTagParser extends Parser {
     }
     const self = this as unknown as Internals;
     for (; i < afe.length; i++) {
-      if (this.opens.length > this.depthCap || this.clonesLeft <= 0) return;
+      if (this.opens.length > this.depthCap || this.clonesLeft <= 0) {
+        // Cut by the cap (0.2.55): the tree holds elements deeper than the limit; stop where that cannot change.
+        if (this.opens.length > this.depthCap && this.cutStopDepth !== Number.POSITIVE_INFINITY) this.checkDepth(this.cutStopDepth);
+        return;
+      }
       this.clonesLeft--;
       const entry = afe[i] as Entry;
       const attribs = { ...entry.attribs };
       self.cbs.onopentagname?.(entry.name);
       self.cbs.onopentag?.(entry.name, attribs, true);
       self.stack.unshift(entry.name);
+      this.stackVersion++;
       const open: Open = { name: entry.name, attribs: entry.attribs, node: this.tree !== null ? this.tree.opened() : null, foreign: false, entry, marker: false };
       this.opens.unshift(open);
       entry.open = open;
@@ -717,12 +888,32 @@ export class EndTagParser extends Parser {
     if (at === -1) return;
     if (this.adoptable !== null && !this.adoptable(this.opens.length - 1 - at)) return;
     const self = this as unknown as Internals;
+    this.dropContext(at);
     this.opens.splice(at, 1);
     self.stack.splice(at, 1);
     this.restack();
   }
 
+  /** Whether htmlparser2 keeps an entry on its foreign context for the open element `o`: it pushes one for svg, math and
+   * every integration point name, in either namespace, and the handler one for a glyph (Open.context). */
+  private pushesContext(o: Open): boolean {
+    return o !== PLACEHOLDER_OPEN && (o.name === 'svg' || o.name === 'math' || INTEGRATION_NAMES.has(o.name) || o.context === true);
+  }
+
+  /** Takes off htmlparser2's foreign context the entry of the open element at `at`, for an element taken off the stack
+   * other than by popElement, which keeps the two in step itself: the entries of the elements inside it come first.
+   * Without it an HTML element named mn or title that the adoption agency took out of an integration point left its entry
+   * behind, so "<svg><title><div><b><mn><blockquote></b></div></title><b>" read the b as SVG (check round 10 of 0.2.55). */
+  private dropContext(at: number): void {
+    const o = this.opens[at];
+    if (o === undefined || !this.pushesContext(o)) return;
+    let k = 0;
+    for (let i = 0; i < at; i++) if (this.pushesContext(this.opens[i]!)) k++;
+    (this as unknown as Internals).foreignContext.splice(k, 1);
+  }
+
   private restack(): void {
+    this.stackVersion++;
     if (this.tree === null) return;
     const nodes: unknown[] = [];
     for (let i = this.opens.length - 1; i >= 0; i--) nodes.push(this.opens[i]!.node);
@@ -774,21 +965,43 @@ export class EndTagParser extends Parser {
         // Every element taken off here sits inside the formatting element, at a smaller index, so the formatting
         // element's own index drops by one for each.
         const outer = this.liftDepth === null ? chainIndex + 1 : this.liftDepth(chainIndex);
+        // The special elements from the formatting element inward, the containers among them: a browser runs one round
+        // of the outer loop for each (the furthest block of that round) and one more with no furthest block.
+        let specials = this.containersBeyond === null ? 0 : this.containersBeyond(chainIndex);
+        for (let i = f - 1; i >= 0; i--) if (isSpecial(this.opens[i]!)) specials++;
         let at = f;
         for (let o = outer - 1; o > chainIndex; o--) {
           const i = this.opens.length - 1 - o;
           const open = this.opens[i];
           if (open === undefined || open.entry !== null || open.foreign || isSpecial(open) || open.name === 'svg' || open.name === 'math') continue;
+          this.dropContext(i);
           this.opens.splice(i, 1);
           self.stack.splice(i, 1);
           this.tree?.lifted?.(o);
           at--;
         }
+        this.dropContext(at);
         this.opens.splice(at, 1);
         self.stack.splice(at, 1);
         this.removeEntry(fe);
         this.tree?.lifted?.(chainIndex);
         this.restack();
+        // The last round of the browser's outer loop has no furthest block below the clone of the formatting element, so
+        // it pops every element from the top of the stack down to the clone: what the innermost container or the
+        // innermost special element opened inside it holds is closed, and a formatting element among them stays on the
+        // list to be opened again (0.2.55, K1; up to 0.2.54 the elements opened inside the container stayed open, and
+        // "<b>", "- a", "<cite>", "</b>", "b" hid the b text). The outer loop runs 8 rounds at most, so a stack with
+        // eight special elements or more never reaches that round and keeps them.
+        if (specials < 8 && this.containerDepth !== null) {
+          let keep = this.containerDepth();
+          for (let i = 0; i < this.opens.length - keep; i++) {
+            if (isSpecial(this.opens[i]!)) {
+              keep = this.opens.length - i;
+              break;
+            }
+          }
+          while (this.opens.length > keep) self.popElement(true);
+        }
         return true;
       }
       const moves = fb !== -1 && this.tree !== null && this.opens.length <= this.depthCap && !this.opens.slice(0, f + 1).some((o) => o.foreign) && !blocked;
@@ -859,6 +1072,10 @@ export class EndTagParser extends Parser {
     fe.open = null;
     chain.splice(chain.indexOf(block) + 1, 0, adopted);
     const self = this as unknown as Internals;
+    // The elements the steps took off the stack leave htmlparser2's foreign context too, innermost last so that the
+    // indexes of the others stay where they are.
+    const kept = new Set(chain);
+    for (let i = this.opens.length - 1; i >= 0; i--) if (!kept.has(this.opens[i]!)) this.dropContext(i);
     this.opens.length = 0;
     self.stack.length = 0;
     for (let i = chain.length - 1; i >= 0; i--) {
@@ -868,9 +1085,112 @@ export class EndTagParser extends Parser {
     this.restack();
   }
 
+  /**
+   * Whether svg and math are open inside each other with no integration point between them, from the current node out
+   * (0.2.55). This parser reads such a math as MathML and such an svg as SVG, while a browser makes it an element of the
+   * namespace around it, so in "<svg><math><desc>" the desc is an HTML integration point in a browser. The end tags
+   * </p> and </br> and the start tags of a table and its parts are then read as before rather than taken out of an
+   * element the parser may have in the wrong namespace. An HTML element this parser opened in such an integration
+   * point, such as the tr in "<svg><math><mtext><tr>", is an element of the outer namespace in a browser too, so the
+   * walk goes on through it; only a start tag that ends foreign content in a browser (BREAKOUT_TAGS) stops it (check
+   * round 10 of 0.2.55). The walk also goes on past an integration point, because a pair further out puts every element
+   * inside it in the wrong namespace: in "<svg><math><desc><mtext><math>" the desc is an SVG integration point in a
+   * browser and the mtext an HTML element, where this parser has a MathML desc and a MathML mtext.
+   */
+  private mixedForeign(): boolean {
+    if (this.mixedRoots === 0) return false;
+    for (let i = 0; i < this.opens.length; i++) {
+      const o = this.opens[i]!;
+      if (!o.foreign) {
+        if (BREAKOUT_TAGS.has(o.name)) return false;
+        continue;
+      }
+      if (o.mixed === true) return true;
+    }
+    return false;
+  }
+
+  /** Whether `name` is an mglyph or malignmark start tag whose parent, the current node of the handler (it has not
+   * opened the tag yet), is a MathML text integration point (mi, mo, mn, ms, mtext): a browser inserts it as a MathML
+   * element rather than reading it by the HTML rules (0.2.55). */
+  private mathGlyph(name: string): boolean {
+    if (name !== 'mglyph' && name !== 'malignmark') return false;
+    // The placeholder of onopentagname stands on top while htmlparser2 reads the tag.
+    const parent = this.opens[0] === PLACEHOLDER_OPEN ? this.opens[1] : this.opens[0];
+    return parent !== undefined && parent.foreign && parent.ns === 2 && MATH_TEXT_POINTS.has(parent.name) && (this as unknown as Internals).foreignContext[0] === 0;
+  }
+
+  /** How many of the innermost open elements a browser has in svg or math outside an integration point, by the namespaces
+   * it gives them: an element inside an SVG element is SVG and one inside a MathML element is MathML whatever its name,
+   * until an integration point (foreignObject, desc and title in SVG; mi, mo, mn, ms, mtext and an annotation-xml with
+   * an HTML encoding in MathML), inside which svg and math open their own namespaces again. Used where this parser has
+   * svg and math open inside each other (mixedForeign), so the walk is rare (check round 10 of 0.2.55). */
+  private browserForeignTop(): number {
+    let top = 0;
+    while (top < this.opens.length && this.bnsOf(this.opens[top]!) !== 0 && !this.bpointOf(this.opens[top]!)) top++;
+    return top;
+  }
+
   /** A start tag that leaves foreign content: an HTML element name a browser does not insert in svg or math. */
   private breaksOut(name: string): boolean {
-    return BREAKOUT_TAGS.has(name) && this.isInForeignContext();
+    return BREAKOUT_TAGS.has(name) && this.inForeign();
+  }
+
+  /** The open element names `stack` (innermost first, aligned with this.opens) as a browser has them: an element a
+   * browser has in HTML keeps its name, the outermost element of a run in svg or math is named svg or math, an
+   * integration point desc (SVG) or mtext (MathML), and any other element in svg or math #foreign, so that the
+   * name-based table rules read the stack in the namespaces a browser gives it, also while svg and math are open inside
+   * each other. */
+  private browserNames(stack: readonly string[]): string[] {
+    const memo = this.namesMemo;
+    const own = stack === (this as unknown as Internals).stack;
+    if (own && memo !== null && memo.version === this.stackVersion && memo.length === stack.length) return memo.names;
+    const names = stack.map((n, i) => {
+      const open = this.opens[i];
+      if (open === undefined || open === PLACEHOLDER_OPEN) return n;
+      if (open.bname !== undefined) return open.bname;
+      const name = this.browserName(n, i, open);
+      // Kept for an element of svg or math only, whose name on the stack never changes (the form rule renames an open HTML
+      // form for a while); an annotation-xml learns at the end of its start tag whether it is an integration point.
+      if (open.pending !== true && this.bnsOf(open) !== 0) open.bname = name;
+      return name;
+    });
+    if (own) this.namesMemo = { version: this.stackVersion, length: stack.length, names };
+    return names;
+  }
+
+  /** The name browserNames gives the open element `open`, named `n`, at `i` of the stack. */
+  private browserName(n: string, i: number, open: Open): string {
+    const ns = this.bnsOf(open);
+    if (ns === 0) return n;
+    if (this.bpointOf(open)) return ns === 1 ? 'desc' : 'mtext';
+    let j = i + 1;
+    while (this.opens[j] === PLACEHOLDER_OPEN) j++;
+    const parent = this.opens[j];
+    if (parent === undefined || this.bnsOf(parent) === 0 || this.bpointOf(parent)) return ns === 1 ? 'svg' : 'math';
+    return FOREIGN_NAME;
+  }
+
+  /** Whether a browser ignores the start tag `name` of a table part here (strayTablePart over browserNames). With svg or
+   * math open the answer, which does not depend on which table part it is, is kept while the stack stays as it is. */
+  private strayPart(name: string): boolean {
+    const self = this as unknown as Internals;
+    if (this.foreignRoots === 0) return strayTablePart(self.stack, name, true);
+    if (name === 'table' || !TABLE_START_TAGS.has(name)) return false;
+    const names = this.browserNames(self.stack);
+    const memo = this.namesMemo!;
+    if (memo.stray === undefined) memo.stray = strayTablePart(names, name, true);
+    return memo.stray;
+  }
+
+  /** Whether the current node is in svg or math outside an integration point. While svg and math are open inside each
+   * other (mixedForeign) it is read by the namespaces a browser gives them: in "<math><svg><desc><div>" the desc is a
+   * MathML element in a browser, not an SVG integration point, so the div leaves foreign content (check round 10 of
+   * 0.2.55). Otherwise it is htmlparser2's own reading. */
+  private inForeign(): boolean {
+    if (!this.mixedForeign()) return this.isInForeignContext();
+    const top = this.opens[0] === PLACEHOLDER_OPEN ? this.opens[1] : this.opens[0];
+    return top !== undefined && this.bnsOf(top) !== 0 && !this.bpointOf(top);
   }
 }
 
@@ -890,6 +1210,14 @@ interface Internals {
 
 // The names htmlparser2 pushes a foreign context for, with its case for foreignObject inside svg.
 const INTEGRATION_NAMES = new Set(['mi', 'mo', 'mn', 'ms', 'mtext', 'annotation-xml', 'foreignObject', 'desc', 'title']);
+// The SVG element names htmlparser2 12.0.0 writes in mixed case (svgTagNameAdjustments), in lower case.
+const SVG_MIXED_CASE_NAMES = new Set([
+  'altglyph', 'altglyphdef', 'altglyphitem', 'animatecolor', 'animatemotion', 'animatetransform', 'clippath', 'feblend',
+  'fecolormatrix', 'fecomponenttransfer', 'fecomposite', 'feconvolvematrix', 'fediffuselighting', 'fedisplacementmap',
+  'fedistantlight', 'fedropshadow', 'feflood', 'fefunca', 'fefuncb', 'fefuncg', 'fefuncr', 'fegaussianblur', 'feimage',
+  'femerge', 'femergenode', 'femorphology', 'feoffset', 'fepointlight', 'fespecularlighting', 'fespotlight', 'fetile',
+  'feturbulence', 'foreignobject', 'glyphref', 'lineargradient', 'radialgradient', 'textpath',
+]);
 // The HTML integration points of SVG and the MathML text integration points.
 const SVG_POINTS = new Set(['foreignObject', 'foreignobject', 'desc', 'title']);
 const MATH_TEXT_POINTS = new Set(['mi', 'mo', 'mn', 'ms', 'mtext']);
@@ -974,13 +1302,24 @@ const PLACEHOLDER_OPEN: Open = { name: ' table start', attribs: {}, node: null, 
 // through it. The MathML and SVG ones are left out: the rule is not applied while svg or math is open.
 // select bounds every scope in the select parser of current browsers (0.2.54): "<div><select></div>x" keeps x in the
 // select, as "<p>a<select></p>b" keeps b.
+/** The elements of a tree the parser opened in the SVG or MathML namespace: svg, math and what is opened inside them outside
+ * an integration point (0.2.55). A tr, td or caption there is no part of a table, and the readers of the tree ask this,
+ * because the tree itself carries no namespace. */
+export const FOREIGN_NODES = new WeakSet<object>();
+
+const FOREIGN_NAME = '#foreign';
+
 export const SCOPE_BOUNDARY_TAGS = new Set(['applet', 'caption', 'html', 'table', 'td', 'th', 'marquee', 'object', 'select', 'template']);
 
-/** The index of a select in the default scope of `open` (innermost first), or null. */
-function selectInScope(open: readonly string[]): number | null {
+/** The index of a select in the default scope of `open` (innermost first), or null. With `foreignAt` (the namespace of
+ * each open element) the integration points of svg and math bound the scope too, as in a browser: in
+ * "<select><math><mtext><input>" the input opens in the mtext (check round 10 of 0.2.55). */
+function selectInScope(open: readonly string[], foreignAt?: (i: number) => number): number | null {
   for (let i = 0; i < open.length; i++) {
     const n = open[i]!;
     if (n === 'select') return i;
+    const ns = foreignAt === undefined ? 0 : foreignAt(i);
+    if (ns !== 0 && foreignSpecial(n, ns)) return null;
     if (TABLE_ONLY_BOUNDARY_TAGS.has(n) && !inTable(open, i)) continue;
     if (SCOPE_BOUNDARY_TAGS.has(n)) return null;
   }
@@ -1026,18 +1365,26 @@ export function readsAsAnyOther(name: string): boolean {
 }
 
 // The special category of HTML: an "any other end tag" stops at one, and the adoption agency's furthest block is one.
-// search and dialog are not in it: in the browser "<span>a<search>b</span>c" ends the span (measured 2026-12-06).
+// search and dialog are not in it: in the browser "<span>a<search>b</span>c" ends the span (measured 2026-12-06), while
+// "<span>a<noscript>b</span>c" keeps c in the noscript, so noscript is (0.2.55, measured 2026-12-07).
 const SPECIAL_TAGS = new Set([
   CONTAINER_PLACEHOLDER,
   'address', 'applet', 'area', 'article', 'aside', 'base', 'basefont', 'bgsound', 'blockquote', 'body', 'br', 'button',
   'caption', 'center', 'col', 'colgroup', 'dd', 'details', 'dir', 'div', 'dl', 'dt', 'embed', 'fieldset', 'figcaption',
   'figure', 'footer', 'form', 'frame', 'frameset', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'head', 'header', 'hgroup', 'hr',
   'html', 'iframe', 'img', 'input', 'keygen', 'li', 'link', 'listing', 'main', 'marquee', 'menu', 'meta', 'nav',
-  'noembed', 'noframes', 'object', 'ol', 'p', 'param', 'plaintext', 'pre', 'script', 'section', 'select',
+  'noembed', 'noframes', 'noscript', 'object', 'ol', 'p', 'param', 'plaintext', 'pre', 'script', 'section', 'select',
   'source', 'style', 'summary', 'table', 'tbody', 'td', 'template', 'textarea', 'tfoot', 'th', 'thead', 'title', 'tr',
   'track', 'ul', 'wbr', 'xmp',
 ]);
 const FOREIGN_SPECIAL_TAGS = new Set(['mi', 'mo', 'mn', 'ms', 'mtext', 'annotation-xml', 'foreignObject', 'foreignobject', 'desc', 'title']);
+
+/** Whether the end tag of a formatting element in a Markdown list or blockquote takes an element named `name` off the stack
+ * from around the container without closing it: one that is neither special nor a formatting element nor foreign
+ * (0.2.55, the lift of EndTagParser.adoption). */
+export function liftsAcross(name: string): boolean {
+  return !SPECIAL_TAGS.has(name) && !FORMATTING_TAGS.has(name) && name !== 'svg' && name !== 'math';
+}
 
 function isSpecial(open: Open): boolean {
   return open.foreign ? foreignSpecial(open.name, open.ns ?? 0) : SPECIAL_TAGS.has(open.name);
@@ -1110,6 +1457,16 @@ function headingInScope(open: readonly string[]): number | null {
  * browser keeps it inside the template. A formatting element's end tag runs the adoption agency in EndTagParser.
  */
 export function scopeIgnoresEndTag(open: readonly string[], name: string, foreignAt?: (i: number) => number, foreignOpen?: boolean): boolean {
+  if ((name === 'colgroup' || name === 'col') && foreignAt !== undefined && (foreignOpen ?? hasForeign(open))) {
+    // A browser walks from the current node through the elements of svg or math, and one of that name is popped to.
+    // At the first HTML element the HTML rules read it, which never close an element in svg or math: in
+    // "<math><colgroup><mo><div><colgroup></colgroup>" the end tag is ignored, where htmlparser2 closed the colgroup of
+    // MathML with the div (check round 10 of 0.2.55). An HTML element of that name is left to htmlparser2, as before.
+    let i = 0;
+    for (; i < open.length && foreignAt(i) !== 0; i++) if (open[i] === name) return false;
+    for (; i < open.length; i++) if (foreignAt(i) === 0 && open[i] === name) return false;
+    return true;
+  }
   if (OTHER_RULE_TAGS.has(name)) return false;
   if (foreignOpen ?? hasForeign(open)) return foreignAt === undefined ? false : foreignIgnoresEndTag(open, name, foreignAt);
   const at = open.indexOf(name);
@@ -1314,6 +1671,8 @@ function paragraphPops(open: readonly string[], from: number, quirks: boolean): 
     const n = open[i]!;
     if (n === 'p') return i + 1;
     if (paragraphStop(n)) break;
+    // The integration point the tag stands in bounds the button scope, so a paragraph outside the svg or math stays open.
+    if (n === 'svg' || n === 'math') break;
     if (TABLE_ONLY_BOUNDARY_TAGS.has(n) && !inTable(open, i)) continue;
     if (n === 'button' || SCOPE_BOUNDARY_TAGS.has(n)) break;
   }
@@ -1330,15 +1689,33 @@ function paragraphPops(open: readonly string[], from: number, quirks: boolean): 
  * select first (0.2.54); and a <table> start tag in body closes an open paragraph in button scope, with an inline or a
  * formatting element open in it, unless the page is read in quirks mode. htmlparser2 closes only the innermost element
  * and only some of these, so up to 0.2.52 "<table><div hidden><tr><td>x" kept x inside the hidden div.
- * A start tag of a table part outside any table, which a browser ignores, is left to htmlparser2, and so is everything
- * while svg or math is open.
+ * A start tag of a table part outside any table, which a browser ignores, is left to htmlparser2, and so is a tag read
+ * while an svg or math stands between it and the element that sets the insertion mode, with two exceptions (0.2.55).
+ * The caller reads the tag as an HTML one, so it stands in an integration point of that svg or math, and a browser reads
+ * it by the insertion mode that was current when the svg or math opened. An svg or math in a table, a row group, a row
+ * or a column group, which a browser moved in front of the table while it stayed in the table's mode, as in
+ * "<table><math><mtext><div><table>": a <table> start tag ends the open table with the svg or math in it, and a row or
+ * cell start tag closes back to the table context. An svg or math in a cell or a caption: a table part's start tag closes
+ * the cell or caption with the svg or math in it, while a <table> start tag opens a table inside the integration point
+ * and is left to htmlparser2. A table that is itself open inside an integration point sets the mode as any table does;
+ * one that stands in svg or math with no integration point between is foreign and leaves the tag to htmlparser2.
+ * Up to 0.2.54 every one of these tags opened inside the element around it, such as a hidden div.
  */
 export function tableStartPops(open: readonly string[], name: string, quirks = false): number | null {
-  for (const n of open) if (n === 'svg' || n === 'math') return null;
   let pops = 0;
   for (;;) {
     const m = tableModeAt(open, pops);
     if (m === null) return pops > 0 ? pops : null;
+    if (!integratedAbove(open, m.at)) return pops > 0 ? pops : null;
+    let foreign = false;
+    for (let i = pops; i < m.at && i < open.length; i++) if (open[i] === 'svg' || open[i] === 'math') foreign = true;
+    if (foreign) {
+      const tableLevel = m.mode === 'table' || m.mode === 'group' || m.mode === 'row' || m.mode === 'colgroup';
+      const cellLevel = (m.mode === 'cell' || m.mode === 'caption') && name !== 'table';
+      // In body the tag is read by the body rule in the integration point too, so a <table> start tag keeps an open
+      // paragraph there in quirks mode, as it does outside svg and math (check round 10 of 0.2.55).
+      if (!tableLevel && !cellLevel && m.mode !== 'body') return pops > 0 ? pops : null;
+    }
     const before = pops;
     switch (m.mode) {
       case 'select':
@@ -1375,14 +1752,39 @@ export function tableStartPops(open: readonly string[], name: string, quirks = f
   }
 }
 
+/** Whether every svg or math above the element at `at` of `open` (innermost first) is entered through an integration
+ * point between the two, as an HTML table inside an mtext or a foreignObject is. Without one, the element is foreign. */
+function integratedAbove(open: readonly string[], at: number): boolean {
+  let point = false;
+  for (let i = at + 1; i < open.length; i++) {
+    const n = open[i]!;
+    if (n === 'svg' || n === 'math') {
+      if (!point) return false;
+      point = false;
+    } else if (FOREIGN_SPECIAL_TAGS.has(n)) point = true;
+  }
+  return true;
+}
+
 /** Whether a browser ignores the start tag `name` of a table part (a row, cell, row group, caption, column or column
  * group) because no table is open to hold it (tableModeAt reads body). `open` is the stack of open element names, the
  * innermost first. htmlparser2 opens it, so up to 0.2.52 "<div><tr hidden>x" hid x, and the stray row could take a
  * closing tag such as </div> meant for an element around it. */
-export function strayTablePart(open: readonly string[], name: string): boolean {
+export function strayTablePart(open: readonly string[], name: string, inPoint = false): boolean {
   if (name === 'table' || !TABLE_START_TAGS.has(name)) return false;
-  for (const n of open) if (n === 'svg' || n === 'math') return false;
-  return tableModeAt(open, 0)?.mode === 'body';
+  // `inPoint`: the caller read the tag in an integration point of svg or math, where a browser reads it by the body rule
+  // when no table part is open, so "<svg><desc><caption>" drops the caption (check round 10 of 0.2.55). Without it an
+  // open svg or math leaves the tag to htmlparser2, as up to 0.2.54.
+  if (!inPoint) for (const n of open) if (n === 'svg' || n === 'math') return false;
+  const m = tableModeAt(open, 0);
+  if (m !== null) return m.mode === 'body';
+  // A select outside a table ignores it too, as in "<select><td><input>x", where the input then ends the select and x
+  // follows it (check round 10 of 0.2.55); in a template the tag is left to htmlparser2.
+  for (const n of open) {
+    if (n === 'template') return false;
+    if (n === 'select') return true;
+  }
+  return false;
 }
 
 /**
@@ -1391,10 +1793,22 @@ export function strayTablePart(open: readonly string[], name: string): boolean {
  * written directly in a table a row group. </tr> then closes the cell with everything open in it, and </tbody> closes
  * the cell and the row as well. null where no such element is implied or the tag has one of its own, which htmlparser2
  * and the scope rule read. Up to 0.2.52 "<table hidden><td>x</tr>y" kept y in the hidden cell.
+ * With `foreignAt` (which open elements are in svg or math) the foreign elements are read as a browser reads them (0.2.55):
+ * an end tag of the name of an element in svg or math above the first HTML element is that element's own, and otherwise
+ * the foreign elements are passed over, because the insertion mode did not change when they were opened and the end tag
+ * is read by it with them on the stack: "<table><tr><td><svg></tbody>x" closes the cell, the row and the implied row
+ * group, and x is outside the table. Up to 0.2.54 the end tag was ignored while svg or math was open.
  */
-export function impliedEndPops(open: readonly string[], name: string): number | null {
+export function impliedEndPops(open: readonly string[], name: string, foreignAt?: (i: number) => number): number | null {
   if (name !== 'tr' && name !== 'tbody') return null;
-  for (const n of open) if (n === 'svg' || n === 'math') return null;
+  if (foreignAt === undefined) {
+    for (const n of open) if (n === 'svg' || n === 'math') return null;
+  } else {
+    for (let i = 0; i < open.length && foreignAt(i) !== 0; i++) if (open[i] === name) return null;
+    // Whatever the foreign elements are called, none of them is a table part: the names are replaced one for one, so the
+    // counts below stay counts of the open elements.
+    open = open.map((n, i) => (foreignAt(i) !== 0 ? FOREIGN_NAME : n));
+  }
   const m = tableModeAt(open, 0);
   if (m === null || m.mode === 'select' || (m.mode !== 'cell' && (m.mode !== 'row' || name !== 'tbody'))) return null;
   for (const n of open) {
@@ -1516,10 +1930,11 @@ export class ParseDepthStop extends Error {
  * with `page`, the doctype decides quirks mode, and with `strays` (by default `page`) a table part's start tag outside a
  * table is dropped (strayTablePart). `depthCap` is the caller's depth limit with a margin (EndTagParser.depthCap), and
  * with `stopDepth` the parse throws ParseDepthStop once the tree is deeper than that for good. */
-export function parseHtmlDocument(data: string, options: ParserOptions & DomHandlerOptions = {}, page = false, depthCap = DEFAULT_DEPTH_CAP, strays = page, stopDepth = Number.POSITIVE_INFINITY): Document {
+export function parseHtmlDocument(data: string, options: ParserOptions & DomHandlerOptions = {}, page = false, depthCap = DEFAULT_DEPTH_CAP, strays = page, stopDepth = Number.POSITIVE_INFINITY, cutStopDepth = Number.POSITIVE_INFINITY): Document {
   const handler = new TreeHandler(undefined, options);
   const parser = new EndTagParser(handler, options, handler);
   parser.stopDepth = stopDepth;
+  parser.cutStopDepth = cutStopDepth;
   parser.dropStrayParts = strays;
   parser.detectQuirks = page;
   parser.depthCap = depthCap;
