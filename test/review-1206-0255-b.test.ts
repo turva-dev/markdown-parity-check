@@ -453,7 +453,8 @@ describe("K4: a table start tag in svg and math open inside each other (check ro
   const cases: ['md' | 'html', string, string[], boolean][] = [
     ["html", "<table hidden><svg><math><mtext><tr>ZQW1", [], true],
     ["html", "<table hidden><tr><td><svg><math><mtext><tr>ZQW2", [], true],
-    ["html", "<table hidden><math><svg><foreignObject><tr>ZQW3", [], true],
+    // Updated for ag-0257 Item 1(d): MathML <svg> is not skipped (Chrome 156, measured 2026-12-07).
+    ["html", "<table hidden><math><svg><foreignObject><tr>ZQW3", ["ZQW3"], false],
   ];
   for (const [side, input, expected, control] of cases) {
     it(`${side} ${JSON.stringify(input)}${control ? ' (control)' : ''}`, () => {
@@ -476,7 +477,8 @@ describe("K4: a row and a cell in svg and math open inside each other (check rou
     ["html", "<table><svg><math><mtext><tr><td>ZQY1</td></tr></mtext></math></svg>ZQY2", ["ZQY2"], true],
     ["html", "<table><svg><math><mi><tr><td>ZQY3</td></tr></mi></math></svg>ZQY4", ["ZQY4"], true],
     ["html", "<table><tr><td><svg><math><mtext><tr><td>ZQY5</td></tr></mtext></math></svg>ZQY6", ["ZQY6"], true],
-    ["html", "<table><math><svg><desc><tbody><tr>ZQY7</tr></tbody></desc></svg></math>ZQY8", ["ZQY8"], true],
+    // Updated for ag-0257 Item 1(d): MathML <svg> is not skipped (Chrome 156, measured 2026-12-07).
+    ["html", "<table><math><svg><desc><tbody><tr>ZQY7</tr></tbody></desc></svg></math>ZQY8", ["ZQY7", "ZQY8"], false],
   ];
   for (const [side, input, expected, control] of cases) {
     it(`${side} ${JSON.stringify(input)}${control ? ' (control)' : ''}`, () => {
@@ -531,7 +533,8 @@ describe("Check round 10 of 0.2.55: the namespaces a browser gives svg and math,
     ["html", "<table><svg><math><desc><tr><b>ZQK2", ["ZQK2"], true],
     ["html", "<table><math><svg><annotation-xml encoding=\"text/html\"><table>ZQK3", ["ZQK3"], true],
     ["html", "<table><svg><foreignObject></foreignObject><td> ZQR6", [], true],
-    ["html", "<math><template><template></template><mi><template></template><math><template></p><annotation-xml encoding=\"application/xhtml+xml\"/><template></template></template> ZQR96", [], true],
+    // Updated for ag-0257 Item 1(d): MathML <template> is not skipped (Chrome 156, measured 2026-12-07).
+    ["html", "<math><template><template></template><mi><template></template><math><template></p><annotation-xml encoding=\"application/xhtml+xml\"/><template></template></template> ZQR96", ["ZQR96"], false],
     ["html", "<math><template><mtext><p></template><template></br> ZQR43", [], true],
     ["html", "<svg><math><desc><mtext><math></p></math><p> ZQR2", [], true],
     ["html", "<math><svg><desc><template><svg></br><template/></template></math> ZQR35", ["ZQR35"], true],
@@ -553,7 +556,8 @@ describe("Check round 10 of 0.2.55: the namespaces a browser gives svg and math,
     ["html", "<svg><foreignObject><b></b></foreignObject><p>ZQS1", ["ZQS1"], false],
     ["html", "<svg><foreignObject><math><mtext><mglyph/></mtext></math></foreignObject></svg>ZQS2", ["ZQS2"], false],
     ["html", "<select><math><mi><input>ZQS3", [], false],
-    ["html", "<math><template><mtext><p></template>ZQS4", [], false],
+    // Updated for ag-0257 Item 1(d): MathML <template> is not skipped (Chrome 156, measured 2026-12-07).
+    ["html", "<math><template><mtext><p></template>ZQS4", ["ZQS4"], false],
   ];
   for (const [side, input, expected, control] of cases) {
     it(`${side} ${JSON.stringify(input)}${control ? ' (control)' : ''}`, () => {

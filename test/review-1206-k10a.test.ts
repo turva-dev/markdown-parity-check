@@ -47,10 +47,11 @@ describe('F3: a self-closing math element is closed and empty', () => {
 });
 
 describe('F6: a closing tag below a phrasing node ends a hidden or left-out element', () => {
-  it('F6 a closing </span> inside emphasis is not skipped over', () => {
+  it('F6 a closing </span> inside emphasis ends the hidden span cleanly', () => {
     const r = run(src(LEAD), src('Lead <span hidden>*b </span>SMUGGLED five*</span>'), opts);
     assert.equal(r.summary.exitCode, 1);
-    assert.ok(r.findings.some((f) => f.code === 'MARKDOWN_INLINE_HTML_UNSUPPORTED'));
+    assert.ok(r.findings.some((f) => f.code === 'BLOCK_ADDED' && f.after === 'Lead SMUGGLED five'));
+    assert.ok(!r.findings.some((f) => f.code === 'MARKDOWN_INLINE_HTML_UNSUPPORTED'));
   });
   it('F6 a </script> inside a code span of a script element is not skipped over', () => {
     const r = run(src(LEAD), src('Lead <script>a `</script>` SMUGGLED six</script>'), opts);

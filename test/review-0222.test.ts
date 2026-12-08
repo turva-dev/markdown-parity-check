@@ -189,13 +189,15 @@ describe('P06: inline raw HTML in Markdown that the HTML side leaves out is left
     assert.equal(exitOf('<main><p>Hello world</p></main>', 'Hello <span role="navigation">gone</span> world\n'), 0);
   });
 
-  it('a nested element of the same name is skipped through its own closing tag', () => {
-    assert.equal(exitOf('<main><p>Hello world</p></main>', 'Hello <form>a<form>b</form>c</form> world\n'), 0);
+  it('a nested form tag is ignored in a browser and the first closing form tag closes it', () => {
+    assert.equal(exitOf('<main><p>Hello c world</p></main>', 'Hello <form>a<form>b</form>c</form> world\n'), 0);
+    assert.equal(exitOf('<main><p>Hello world</p></main>', 'Hello <form>a<form>b</form>c</form> world\n'), 1);
   });
 
-  it('a tag with no closing tag is reported and its text compared as visible', () => {
+  it('an unclosed left-out inline tag continues hiding its text through the end of the paragraph', () => {
     const report = check('<main><p>Hello world</p></main>', 'Hello <button>CLICK world\n');
-    assert.ok(report.findings.some((f) => f.code === 'MARKDOWN_INLINE_HTML_UNSUPPORTED' && /left-out inline <button>/.test(f.message)));
+    assert.ok(!report.findings.some((f) => f.code === 'MARKDOWN_INLINE_HTML_UNSUPPORTED'));
+    assert.ok(report.findings.some((f) => f.code === 'TEXT_CHANGED'));
     assert.equal(report.summary.exitCode, 1);
   });
 
@@ -347,9 +349,11 @@ describe('0.2.22 follow-up F4: a self-closing left-out foreign element is a clos
     assert.equal(exitOf(`<main><p>${attr}</p></main>`, `${attr}\n`), 0);
   });
 
-  it('controls: an unclosed button still warns, a closed pair is still skipped, and visible text still has to match', () => {
+  it('controls: an unclosed button still hides following text, a closed pair is still skipped, and visible text still has to match', () => {
     const report = check('<main><p>A B</p></main>', 'A <button/>X B\n');
-    assert.ok(report.findings.some((f) => f.code === 'MARKDOWN_INLINE_HTML_UNSUPPORTED' && /left-out inline <button>/.test(f.message)));
+    assert.ok(!report.findings.some((f) => f.code === 'MARKDOWN_INLINE_HTML_UNSUPPORTED'));
+    assert.ok(report.findings.some((f) => f.code === 'TEXT_CHANGED'));
+    assert.equal(report.summary.exitCode, 1);
     assert.equal(exitOf('<main><p>A B</p></main>', 'A <button>X</button> B\n'), 0);
     assert.equal(exitOf('<main><p>A C</p></main>', 'A <svg/> B\n'), 1);
   });

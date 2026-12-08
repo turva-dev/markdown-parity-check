@@ -25,9 +25,10 @@ export interface TreeOps {
   /** `node` left the stack from under `inner` (the open elements opened inside it, the outermost first), which stay
    * inside it in the tree: a </form> that is not the current node's. */
   detached?(node: unknown, inner: unknown[]): void;
-  /** The open element at `index` (the outermost 0) left the stack, and what was open inside it now stands where it
-   * stood: the adoption agency across a Markdown container (EndTagParser.adoption). */
-  lifted?(index: number): void;
+  /** Updates the open-wrapper depths of active Markdown containers after multi-round adoption (EndTagParser.adoptWithContainers). */
+  setContainerDepths?(depths: number[]): void;
+  /** `node` was removed from the stack by adoption from around `innerWrappers` and `innerContainerIndices` (0-based into active containers). */
+  liftedNode?(node: unknown, innerWrappers: unknown[], innerContainerIndices: number[]): void;
 }
 
 /** An element the parser holds open, in step with htmlparser2's own stack of names. */
@@ -56,9 +57,30 @@ interface Open {
   bns?: number;
   /** It is an integration point in the namespace a browser gives it. */
   bpoint?: boolean;
-  /** Its name in browserNames, kept once it is read: it depends only on the element and the one it stands in, which stay
-   * as they are while it is open. */
-  bname?: string;
+  /** Opened as a font element inside svg or math; breaks out to HTML if color, face or size is read on it. */
+  fontForeign?: boolean;
+  /** Opened in foreign content under a name htmlparser2 treats as an HTML void element (e.g. <math><input>). */
+  foreignVoid?: boolean;
+  /** Start index captured at emitOpenTag for foreignVoid elements so endOpenTag restores startIndex without void close. */
+  openStart?: number;
+  /** O(1) bottom-up stack summaries maintained at push, font breakout, annotation-xml update, and restack. */
+  sDepth?: number;
+  sBname?: string;
+  sMixed?: boolean;
+  sHtmlTemplate?: boolean;
+  sFormTemplate?: boolean;
+  sInTable?: boolean;
+  sTableHeadOrFoot?: boolean;
+  sTableNoTpl?: boolean;
+  sIntState?: 0 | 1 | 2;
+  sMode?: TableMode | 'select' | null;
+  sModeAt?: number;
+  sStrayNull?: boolean;
+  sForeignDepth?: number;
+  sTableDepth?: number;
+  sTrBeforeTable?: boolean;
+  sTbodyBeforeTable?: boolean;
+  sPDepth?: number;
 }
 
 /** An entry of the list of active formatting elements: the start tag a browser opens again, and the element it opened
@@ -149,35 +171,67 @@ export class EndTagParser extends Parser {
   private foreignRoots = 0;
   /** How many open elements are `mixed` (Open.mixed), so that the rules that read them skip their stack walk when none is. */
   private mixedRoots = 0;
-  /** Counts every change of the stack of open elements, so that browserNames and the stray table part rule can reuse
-   * what they read while the stack stays as it is: a run of ignored table parts in an integration point deep in svg or
-   * math read the whole stack for each tag (check round 10 of 0.2.55). */
-  private stackVersion = 0;
-  private namesMemo: { version: number; length: number; names: string[]; stray?: boolean } | null = null;
 
   constructor(cbs: ConstructorParameters<typeof Parser>[0], options?: ParserOptions, tree?: TreeOps) {
     super(cbs, options);
     this.tree = tree ?? null;
     // htmlparser2 calls these through `this`, so instance properties stand in for its private methods.
     const self = this as unknown as Internals;
-    const popElement = self.popElement.bind(this);
+    const popElement = self.popElement;
     self.popElement = (implied: boolean) => {
       this.popsInCall++;
       this.counted(self.stack[0], -1);
       const open = this.opens.shift();
-      this.stackVersion++;
-      popElement(implied);
+      popElement.call(this, implied);
       if (open?.context === true) self.foreignContext.shift();
       if (open?.mixed === true) this.mixedRoots--;
       if (open !== undefined) this.closed(open);
     };
-    const emitOpenTag = self.emitOpenTag.bind(this);
+    const emitOpenTag = self.emitOpenTag;
     self.emitOpenTag = (name: string) => {
       const before = self.stack.length;
+      const openStart = this.startIndex;
+      const foreignVoid = this.tableStarts && this.foreignRoots > 0 && HTML_VOID_TAGS.has(name) && this.inForeign();
       this.popsInCall = 0;
-      emitOpenTag(name);
-      this.stackVersion++;
+      emitOpenTag.call(this, name);
+      if (foreignVoid && self.tagname === name) self.stack.unshift(name);
       if (self.stack.length === before - this.popsInCall + 1 && self.stack[0] === name) {
+        const below = this.realTop();
+        if (this.foreignRoots === 0 && name !== 'svg' && name !== 'math') {
+          if (
+            below !== undefined
+            && below.sMode === 'body'
+            && below.sInTable === false
+            && below.sTableNoTpl === false
+            && below.sMixed === false
+            && (below.sForeignDepth ?? -1) < 0
+            && below.sIntState === 0
+            && below.sStrayNull === false
+            && !SUMMARY_COMPLEX_HTML_TAGS.has(name)
+          ) {
+            const depth = below.sDepth! + 1;
+            const open: Open = {
+              name, attribs: EMPTY_ATTRIBS, node: null, foreign: false, ns: 0, entry: null, marker: false,
+              pending: true, context: undefined, mixed: undefined, bns: 0, bpoint: false,
+              fontForeign: undefined, foreignVoid: undefined, openStart: undefined,
+              sDepth: depth, sBname: name, sMixed: false,
+              sHtmlTemplate: below.sHtmlTemplate, sFormTemplate: below.sFormTemplate,
+              sInTable: false, sTableHeadOrFoot: false, sTableNoTpl: false, sIntState: 0,
+              sMode: 'body', sModeAt: below.sModeAt, sStrayNull: false,
+              sForeignDepth: -1, sTableDepth: below.sTableDepth,
+              sTrBeforeTable: below.sTrBeforeTable, sTbodyBeforeTable: below.sTbodyBeforeTable,
+              sPDepth: name === 'p' ? depth : P_RESET_PLAIN_TAGS.has(name) ? -1 : below.sPDepth,
+            };
+            this.opens.unshift(open);
+            this.counted(name, 1);
+            return;
+          }
+          const open: Open = makeOpen(name, false, 0, true, undefined, undefined, 0, false, undefined, undefined, undefined);
+          this.opens.unshift(open);
+          this.syncSummary(open, below);
+          this.counted(name, 1);
+          return;
+        }
         const fc = self.foreignContext;
         const root = name === 'svg' || name === 'math';
         const point = INTEGRATION_NAMES.has(name);
@@ -196,7 +250,7 @@ export class EndTagParser extends Parser {
         }
         const foreign = root || ns !== 0;
         // The namespace a browser gives the element, from the one its parent gives what it holds (check round 10 of 0.2.55).
-        const parent = this.opens[0] === PLACEHOLDER_OPEN ? this.opens[1] : this.opens[0];
+        const parent = below;
         const around = parent === undefined || this.bnsOf(parent) === 0 || this.bpointOf(parent) ? 0 : this.bnsOf(parent);
         // An mglyph or malignmark is MathML in a MathML text integration point as a browser has it.
         const bglyph = around === 0 && (name === 'mglyph' || name === 'malignmark') && parent !== undefined && this.bnsOf(parent) === 2 && MATH_TEXT_POINTS.has(parent.name);
@@ -204,27 +258,62 @@ export class EndTagParser extends Parser {
         const bpoint = bns === 1 ? SVG_POINTS.has(name) : bns === 2 ? MATH_TEXT_POINTS.has(name) : false;
         const mixed = root && bns !== ns ? true : undefined;
         if (mixed) this.mixedRoots++;
-        this.opens.unshift({ name, attribs: {}, node: null, foreign, ns: foreign ? ns : 0, entry: null, marker: false, pending: true, context: glyph || undefined, mixed, bns, bpoint });
+        const open: Open = makeOpen(
+          name, foreign, foreign ? ns : 0, true, glyph || undefined, mixed, bns, bpoint,
+          (name === 'font' && around !== 0) || undefined,
+          foreignVoid || undefined,
+          foreignVoid ? openStart : undefined,
+        );
+        this.opens.unshift(open);
+        this.syncSummary(open, below);
         this.counted(name, 1);
       }
     };
-    const endOpenTag = self.endOpenTag.bind(this);
+    const endOpenTag = self.endOpenTag;
     self.endOpenTag = (implied: boolean) => {
       const name = self.tagname;
-      const attribs = self.attribs !== null ? { ...self.attribs } : {};
-      const open = this.opens[0];
+      const attribs = self.attribs !== null ? { ...self.attribs } : EMPTY_ATTRIBS;
+      let open = this.opens[0];
       const fresh = open !== undefined && open.pending === true && open.name === name && self.stack[0] === name;
-      endOpenTag(implied);
-      if (fresh) {
-        this.stackVersion++;
+      if (fresh && open !== undefined && this.tableStarts && name === 'font' && open.fontForeign === true && this.hasFontBreakoutAttr(self.attribs)) {
+        // In "in foreign content", <font> with color, face or size pops out to HTML/integration point and reopens as HTML.
+        self.stack.shift();
+        this.opens.shift();
+        this.breakOutForeign();
+        if (this.opens.length <= this.depthCap) this.formattingStart('font');
+        self.stack.unshift('font');
+        open = makeOpen('font', false, 0, true, undefined, undefined, 0, false, undefined, undefined, undefined);
+        this.opens.unshift(open);
+        this.syncSummary(open, this.realBelow(1));
+        self.cbs.onopentagname?.('font');
+      }
+      if (fresh && open !== undefined && open.foreignVoid === true) {
+        // Mirrors htmlparser2 12.0.0 Parser.prototype.endOpenTag (dist/Parser.js) without its isVoidElement onclosetag branch.
+        this.startIndex = open.openStart ?? this.startIndex;
+        if (self.attribs !== null) {
+          self.cbs.onopentag?.(name, self.attribs, implied);
+          self.attribs = null;
+        }
+        self.tagname = '';
+      } else {
+        endOpenTag.call(this, implied);
+      }
+      if (fresh && open !== undefined) {
         open.pending = false;
         open.attribs = attribs;
         open.node = this.tree !== null ? this.tree.opened() : null;
-        if (open.foreign && typeof open.node === 'object' && open.node !== null) FOREIGN_NODES.add(open.node);
+        const nodeNs = this.bnsOf(open);
+        if (nodeNs !== 0 && typeof open.node === 'object' && open.node !== null) {
+          FOREIGN_NODES.add(open.node);
+          FOREIGN_NS.set(open.node, nodeNs);
+        }
         if (name === 'annotation-xml' && open.ns === 2 && HTML_ENCODINGS.has((attribs['encoding'] ?? '').toLowerCase()) && self.stack[0] === name) {
           self.foreignContext[0] = 0;
         }
-        if (name === 'annotation-xml' && open.bns === 2) open.bpoint = HTML_ENCODINGS.has((attribs['encoding'] ?? '').toLowerCase());
+        if (name === 'annotation-xml' && open.bns === 2) {
+          open.bpoint = HTML_ENCODINGS.has((attribs['encoding'] ?? '').toLowerCase());
+          this.syncSummary(open, this.realBelow(1));
+        }
         this.inserted(open);
         if (this.opens.length > this.stopDepth && (this.opens.length & 63) === 0) this.checkDepth(this.stopDepth);
         if (this.formInTable && name === 'form' && self.stack[0] === 'form') {
@@ -268,6 +357,11 @@ export class EndTagParser extends Parser {
   override onselfclosingtag(endIndex: number): void {
     const open = this.opens[0];
     if (this.tableStarts && open !== undefined && open !== PLACEHOLDER_OPEN && open.pending === true) {
+      if (open.name === 'font' && open.fontForeign === true && this.hasFontBreakoutAttr((this as unknown as Internals).attribs)) {
+        // A font with color, face or size breaks out to HTML where a self-closing slash does not close it.
+        this.onopentagend(endIndex);
+        return;
+      }
       // A browser acknowledges the self-closing slash of an element it inserts in svg or math, an integration point such
       // as title, mi or an annotation-xml with an HTML encoding included, and ignores it on an HTML element. htmlparser2
       // reads the slash by the context inside the element, so it kept "<svg><mi><title/>" open, and with svg and math open
@@ -301,22 +395,19 @@ export class EndTagParser extends Parser {
       super.onopentagname(start, endIndex);
       return;
     }
-    if (this.breaksOut(name)) {
+    if (this.foreignRoots > 0 && this.breaksOut(name)) {
       // A browser leaves svg or math for this start tag (an HTML element such as div, p, b or table), up to the nearest
       // HTML element or integration point, and reads the tag there.
       this.endIndex = endIndex;
-      if (this.mixedForeign()) {
-        // With svg and math open inside each other, by the namespaces a browser gives them (check round 10 of 0.2.55).
-        for (let n = this.browserForeignTop(); n > 0; n--) self.popElement(true);
-      } else while (this.opens.length > 0 && this.isInForeignContext()) self.popElement(true);
+      this.breakOutForeign();
     }
-    if (this.dropStrayParts && !this.inForeign() && this.strayPart(name)) {
+    if (this.dropStrayParts && name !== 'table' && TABLE_START_TAGS.has(name) && !this.inForeign() && this.strayPart(name)) {
       // What htmlparser2 does with a second <form>: with no tag name read, the attributes, the end of the tag and a
       // self-closing slash are dropped with it, and what the tag held goes to the element around it.
       this.endIndex = endIndex;
       return;
     }
-    if (name === 'form' && this.formPointer !== null && !this.templateOpen()) {
+    if (name === 'form' && !this.inForeign() && this.formPointer !== null && !this.templateOpen()) {
       // A browser drops a form start tag while its form element pointer is set, also after an end tag of another
       // element closed that form, as in "<div><form></div><form>z" (0.2.54). What htmlparser2 does with a second <form>:
       // the attributes, the end of the tag and a self-closing slash are dropped with it.
@@ -332,16 +423,14 @@ export class EndTagParser extends Parser {
         if (n === 'form') at.push(i);
       });
       for (const i of at) self.stack[i] = HIDDEN_FORM;
-      this.stackVersion++;
       try {
         this.onopentagname(start, endIndex);
       } finally {
         for (let i = 0; i < self.stack.length; i++) if (self.stack[i] === HIDDEN_FORM) self.stack[i] = 'form';
-        this.stackVersion++;
       }
       return;
     }
-    const foreign = this.inForeign() || this.mathGlyph(name);
+    const foreign = this.foreignRoots > 0 && (this.inForeign() || this.mathGlyph(name));
     this.formInTable = false;
     if (!foreign && (name === 'select' || name === 'input')) {
       const at = selectInScope(self.stack, (i) => this.foreignAt(i));
@@ -357,16 +446,17 @@ export class EndTagParser extends Parser {
     if (!foreign && name === 'form') {
       // A browser reads a form start tag in a table by the table rule: the form opens and closes at once, and what
       // follows stays in the table (0.2.54).
-      const mode = tableModeAt(self.stack, 0)?.mode;
-      this.formInTable = mode === 'table' || mode === 'group' || mode === 'row';
+      const mode = this.realTop()?.sMode ?? 'body';
+      // In HTML5 "in column group", <form> pops colgroup and reprocesses in "in table" where it closes immediately.
+      this.formInTable = mode === 'table' || mode === 'group' || mode === 'row' || mode === 'colgroup';
     }
-    // The table rules read the names a browser gives the open elements in svg and math (browserNames): an element named
-    // template or table there is not one, and with svg and math open inside each other the parser may hold an integration
-    // point in the wrong namespace (check rounds 9 and 10 of 0.2.55).
-    const pops = foreign || !TABLE_START_TAGS.has(name) ? null : tableStartPops(this.foreignRoots > 0 ? this.browserNames(self.stack) : self.stack, name, this.quirks);
+    // The table rules read the names a browser gives the open elements in svg and math (via bottom-up sBname summaries):
+    // an element named template or table there is not one, and with svg and math open inside each other the parser may
+    // hold an integration point in the wrong namespace (check rounds 9 and 10 of 0.2.55).
+    const pops = foreign || !TABLE_START_TAGS.has(name) ? null : this.tableStartPopsFast(name, this.quirks);
     // In svg or math no start tag closes an element the way htmlparser2's table and list rules do (0.2.55): a td after a
     // td, a tr after a tr and an a after an a nest there, as a browser reads them, so the placeholder below stands on top
-    // for every start tag read in foreign content.
+    // for every start tag read in foreign content when htmlparser2's openImpliesClose could otherwise pop stack[0].
     let own = pops !== null || foreign || FORM_CONTROL_TAGS.has(name) || (this.containerInnermost !== null && this.containerInnermost());
     if (pops !== null) {
       this.endIndex = endIndex;
@@ -392,13 +482,12 @@ export class EndTagParser extends Parser {
         if (!HEADING_TAGS.has(name)) own = true;
       }
     }
-    if (!foreign && this.opens.length <= this.depthCap) this.formattingStart(name);
-    if (own) {
+    if (!foreign && (this.afe.length > 0 || name === 'a' || name === 'button' || name === 'nobr') && this.opens.length <= this.depthCap) this.formattingStart(name);
+    if (own && self.stack.length > 0 && (HTMLPARSER2_OPEN_IMPLIES_CLOSE.get(name)?.has(self.stack[0]!) ?? false)) {
       // htmlparser2 closes elements of its own for some of these tags (a <td> start tag closes an open thead, a <li> an
-      // innermost li); the browser's rule above has already done what the browser does, so a placeholder stands on top
-      // of the stack while htmlparser2 reads the tag, and is taken out after.
+      // innermost li) when openImpliesClose matches stack[0]; the browser's rule above has already done what the browser
+      // does, so a placeholder stands on top only when htmlparser2 could pop stack[0], and is taken out after.
       self.stack.unshift(PLACEHOLDER);
-      this.stackVersion++;
       this.opens.unshift(PLACEHOLDER_OPEN);
       try {
         super.onopentagname(start, endIndex);
@@ -407,7 +496,6 @@ export class EndTagParser extends Parser {
         if (at !== -1) {
           self.stack.splice(at, 1);
           this.opens.splice(at, 1);
-          this.stackVersion++;
         }
       }
       return;
@@ -438,17 +526,15 @@ export class EndTagParser extends Parser {
       this.closeTag(name, start, endIndex);
       return;
     }
-    if ((name === 'p' || name === 'br') && this.inForeign()) {
+    if (this.foreignRoots > 0 && (name === 'p' || name === 'br') && this.inForeign()) {
       // A browser leaves svg or math for a </p> or </br> end tag, up to the nearest HTML element or integration point, and
       // reads the tag there (0.2.55): in "<table hidden><math></p><td>a" the cell goes into the hidden table. With svg and
       // math open inside each other it reads them by the namespaces a browser gives them: "<svg><math></br>" leaves both,
       // and "<svg><math><foreignObject></br>" stays in the foreignObject, an SVG integration point there (check round 10).
       this.endIndex = endIndex;
-      if (this.mixedForeign()) {
-        for (let n = this.browserForeignTop(); n > 0; n--) self.popElement(true);
-      } else while (this.opens.length > 0 && this.isInForeignContext()) self.popElement(true);
+      this.breakOutForeign();
     }
-    if (name === 'template' && this.foreignRoots > 0 && this.opens.length > 0 && this.foreignAt(0) === 0 && !this.opens.some((o, i) => o.name === 'template' && this.foreignAt(i) === 0)) {
+    if (name === 'template' && this.foreignRoots > 0 && this.opens.length > 0 && this.foreignAt(0) === 0 && this.realTop()?.sHtmlTemplate !== true) {
       // With an HTML element as the current node a </template> is read by the HTML rules, and with no HTML template open
       // it is ignored: an element named template in svg or math is not one, as in "<math><template><mtext><p></template>"
       // (check round 10 of 0.2.55). htmlparser2 closed it. With an element of svg or math as the current node, an
@@ -456,7 +542,7 @@ export class EndTagParser extends Parser {
       this.ignoreEnd(endIndex);
       return;
     }
-    const implied = impliedEndPops(self.stack, name, this.foreignRoots > 0 ? (i) => this.foreignAt(i) : undefined);
+    const implied = this.impliedEndPopsFast(name);
     if (implied !== null) {
       this.endIndex = endIndex;
       for (let i = 0; i < implied; i++) self.popElement(true);
@@ -505,7 +591,7 @@ export class EndTagParser extends Parser {
       return;
     }
     if (name === 'form' && !this.templateOpen() && (!foreign || this.reachesHtmlRules(name)) && this.formEnd(endIndex)) return;
-    if (!foreign && name === 'p' && this.pOpen > 0 && blockStartPops(self.stack, 'p', (i) => (this.opens[i]?.foreign === true ? 1 : 0)) === null) {
+    if (name === 'p' && this.pOpen > 0 && !this.inForeign() && blockStartPops(self.stack, 'p', (i) => (this.opens[i]?.foreign === true ? 1 : 0)) === null) {
       // No paragraph in button scope: a browser opens an empty one where it stands and closes it (htmlparser2 does that
       // only when no p is open at all, and otherwise pops through the button or the element around it).
       this.endIndex = endIndex;
@@ -514,13 +600,56 @@ export class EndTagParser extends Parser {
       this.startIndex = endIndex + 1;
       return;
     }
-    this.closeTag(name, start, endIndex);
+    this.closeTag(name, start, endIndex, read);
   }
 
-  private closeTag(name: string, start: number, endIndex: number): void {
+  private closeTag(name: string, start: number, endIndex: number, read?: string): void {
     if (this.endTag !== null && this.endTag(name)) {
       this.ignoreEnd(endIndex);
       return;
+    }
+    const self = this as unknown as Internals;
+    if (this.tableStarts && read !== undefined && name !== read && this.opens.length > 0 && this.foreignAt(0) === 2) {
+      // htmlparser2 adjusts SVG mixed-case names when foreignContext[0] is SVG (e.g. <math><clipPath><svg><mi></clipPath>),
+      // while the MathML-outer element sits on the stack in lower case. Pop up to that MathML element manually.
+      let at = -1;
+      for (let i = 0; i < this.opens.length && this.foreignAt(i) !== 0; i++) {
+        if (self.stack[i] === name) {
+          at = i;
+          break;
+        }
+      }
+      if (at !== -1) {
+        this.endName = name;
+        try {
+          this.endIndex = endIndex;
+          for (let i = 0; i <= at; i++) self.popElement(i < at);
+          this.startIndex = endIndex + 1;
+        } finally {
+          this.endName = null;
+        }
+        return;
+      }
+    }
+    if (this.tableStarts && HTML_VOID_TAGS.has(name) && this.opens.length > 0 && this.foreignAt(0) !== 0) {
+      let at = -1;
+      for (let i = 0; i < this.opens.length && this.foreignAt(i) !== 0; i++) {
+        if (self.stack[i] === name) {
+          at = i;
+          break;
+        }
+      }
+      if (at !== -1) {
+        this.endName = name;
+        try {
+          this.endIndex = endIndex;
+          for (let i = 0; i <= at; i++) self.popElement(i < at);
+          this.startIndex = endIndex + 1;
+        } finally {
+          this.endName = null;
+        }
+        return;
+      }
     }
     this.endName = name;
     try {
@@ -606,7 +735,7 @@ export class EndTagParser extends Parser {
 
   /** Whether an HTML template is open: inside one a browser reads form tags without the form element pointer. */
   private templateOpen(): boolean {
-    return this.opens.some((o) => o.name === 'template' && !o.foreign);
+    return this.realTop()?.sFormTemplate === true;
   }
 
   /**
@@ -688,13 +817,8 @@ export class EndTagParser extends Parser {
    * began, or -1 with none open. */
   containerDepth: (() => number) | null = null;
 
-  /** Set by the Markdown extractor: how many elements of the stack were open when the outermost open Markdown container
-   * that began inside the element at `index` (the outermost 0) began. */
-  liftDepth: ((index: number) => number) | null = null;
-
-  /** Set by the Markdown extractor: how many open Markdown containers began inside the element at `index` (the outermost
-   * 0), each of them a special element in a browser (0.2.55). */
-  containersBeyond: ((index: number) => number) | null = null;
+  /** Set by the Markdown extractor: the open-wrapper depths of active Markdown containers, outermost first. */
+  openContainerDepths: (() => number[]) | null = null;
 
   /** Pops open elements until `length()` is at most `depth`, the way a matched end tag pops them. */
   popTo(depth: number, length: () => number): void {
@@ -714,6 +838,19 @@ export class EndTagParser extends Parser {
     return out;
   }
 
+  /** Seeds closed entries onto the list of active formatting elements from an earlier block, outermost first. */
+  seedAfe(items: readonly Reopen[]): void {
+    for (const item of items) {
+      const attribs = { ...item.attribs };
+      this.pushEntry({ name: item.name, attribs, key: entryKey(item.name, attribs), open: null, scope: this.scope });
+    }
+  }
+
+  /** Processes text content (quirks detection and active formatting element reconstruction) without writing into the tokenizer. */
+  handleText(data: string): void {
+    if (data.length > 0) this.beforeText(data);
+  }
+
 
   /** An element was opened through htmlparser2: put it on the list of active formatting elements or put a marker. */
   private inserted(open: Open): void {
@@ -723,7 +860,7 @@ export class EndTagParser extends Parser {
       const entry: Entry = { name: open.name, attribs: open.attribs, key: entryKey(open.name, open.attribs), open, scope: this.scope };
       open.entry = entry;
       this.pushEntry(entry);
-    } else if (MARKER_TAGS.has(open.name) || (TABLE_ONLY_BOUNDARY_TAGS.has(open.name) && inTable((this as unknown as Internals).stack, 0))) {
+    } else if (MARKER_TAGS.has(open.name) || (TABLE_ONLY_BOUNDARY_TAGS.has(open.name) && open.sInTable === true)) {
       open.marker = true;
       this.afe.push(MARKER);
       this.scopes.push(this.scope);
@@ -792,8 +929,8 @@ export class EndTagParser extends Parser {
     const current = self.stack[0];
     // An SVG title is an integration point, not the raw text element of HTML: text in it reconstructs the formatting
     // elements, as in "<svg><desc><mo><b></mo></desc><title>x" (check round 10 of 0.2.55).
-    if (current === undefined || (RAW_TEXT_TAGS.has(current) && this.foreignAt(0) === 0) || this.inForeign()) return;
-    if (TABLE_MODE_TAGS.has(current) && !NON_SPACE.test(data)) return;
+    if ((current !== undefined && RAW_TEXT_TAGS.has(current) && this.foreignAt(0) === 0) || this.inForeign()) return;
+    if (current !== undefined && TABLE_MODE_TAGS.has(current) && !NON_SPACE.test(data)) return;
     this.reconstruct();
   }
 
@@ -812,15 +949,30 @@ export class EndTagParser extends Parser {
       }
     }
     if (name === 'button') {
-      // A button start tag closes an open button in scope with everything inside it.
-      const at = self.stack.indexOf('button');
-      if (at !== -1 && !boundedBefore(self.stack, at)) for (let i = 0; i <= at; i++) self.popElement(true);
+      // A button start tag closes an open HTML button in scope with everything inside it.
+      let at = -1;
+      for (let i = 0; i < self.stack.length; i++) {
+        if (this.foreignAt(i) === 0 && self.stack[i] === 'button') {
+          at = i;
+          break;
+        }
+      }
+      if (at !== -1 && !boundedBefore(self.stack, at, (i) => this.foreignAt(i))) for (let i = 0; i <= at; i++) self.popElement(true);
     }
     if (NO_RECONSTRUCT_TAGS.has(name)) return;
     this.reconstruct();
-    if (name === 'nobr' && self.stack.includes('nobr') && !boundedBefore(self.stack, self.stack.indexOf('nobr'))) {
-      this.adoption('nobr');
-      this.reconstruct();
+    if (name === 'nobr') {
+      let at = -1;
+      for (let i = 0; i < self.stack.length; i++) {
+        if (this.foreignAt(i) === 0 && self.stack[i] === 'nobr') {
+          at = i;
+          break;
+        }
+      }
+      if (at !== -1 && !boundedBefore(self.stack, at, (i) => this.foreignAt(i))) {
+        this.adoption('nobr');
+        this.reconstruct();
+      }
     }
   }
 
@@ -857,9 +1009,9 @@ export class EndTagParser extends Parser {
       self.cbs.onopentagname?.(entry.name);
       self.cbs.onopentag?.(entry.name, attribs, true);
       self.stack.unshift(entry.name);
-      this.stackVersion++;
       const open: Open = { name: entry.name, attribs: entry.attribs, node: this.tree !== null ? this.tree.opened() : null, foreign: false, entry, marker: false };
       this.opens.unshift(open);
+      this.syncSummary(open, this.realBelow(1));
       entry.open = open;
     }
   }
@@ -887,6 +1039,11 @@ export class EndTagParser extends Parser {
     const at = this.opens.indexOf(open);
     if (at === -1) return;
     if (this.adoptable !== null && !this.adoptable(this.opens.length - 1 - at)) return;
+    if (this.tree?.detached !== undefined) {
+      const inner: unknown[] = [];
+      for (let i = at - 1; i >= 0; i--) inner.push(this.opens[i]!.node);
+      this.tree.detached(open.node, inner);
+    }
     const self = this as unknown as Internals;
     this.dropContext(at);
     this.opens.splice(at, 1);
@@ -913,7 +1070,7 @@ export class EndTagParser extends Parser {
   }
 
   private restack(): void {
-    this.stackVersion++;
+    this.resyncAll();
     if (this.tree === null) return;
     const nodes: unknown[] = [];
     for (let i = this.opens.length - 1; i >= 0; i--) nodes.push(this.opens[i]!.node);
@@ -942,7 +1099,7 @@ export class EndTagParser extends Parser {
         return true;
       }
       const f = this.opens.indexOf(fe.open);
-      if (f === -1 || boundedBefore(self.stack, f)) return true;
+      if (f === -1 || boundedBefore(self.stack, f, (i) => this.foreignAt(i))) return true;
       // The furthest block: the outermost special element open inside the formatting element.
       let fb = -1;
       for (let k = f - 1; k >= 0; k--) {
@@ -953,56 +1110,8 @@ export class EndTagParser extends Parser {
       }
       const chainIndex = this.opens.length - 1 - f;
       const blocked = this.adoptable !== null && !this.adoptable(chainIndex);
-      // A Markdown container began inside the formatting element: the containers are not on this stack, so the moves
-      // cannot be made. A browser moves the container out of the element, wraps what it holds in a clone, and closes
-      // the clone in the next round, so what follows is outside the element and the container stays open. The element
-      // leaves the stack and the list, and what is open inside it stays open where it stood (0.2.54); popping it would
-      // end the container, and keeping it open hid in "- <b hidden>" and "- </b>" the paragraph after the list.
       if (blocked) {
-        // The browser's inner loop also takes off the stack each element between the formatting element and the
-        // container that is not on the list, such as a span, so the container no longer stands in it ("<b>",
-        // "<span hidden>", "- a", "  </b>" and "  after" shows after). Special, foreign and formatting elements stay.
-        // Every element taken off here sits inside the formatting element, at a smaller index, so the formatting
-        // element's own index drops by one for each.
-        const outer = this.liftDepth === null ? chainIndex + 1 : this.liftDepth(chainIndex);
-        // The special elements from the formatting element inward, the containers among them: a browser runs one round
-        // of the outer loop for each (the furthest block of that round) and one more with no furthest block.
-        let specials = this.containersBeyond === null ? 0 : this.containersBeyond(chainIndex);
-        for (let i = f - 1; i >= 0; i--) if (isSpecial(this.opens[i]!)) specials++;
-        let at = f;
-        for (let o = outer - 1; o > chainIndex; o--) {
-          const i = this.opens.length - 1 - o;
-          const open = this.opens[i];
-          if (open === undefined || open.entry !== null || open.foreign || isSpecial(open) || open.name === 'svg' || open.name === 'math') continue;
-          this.dropContext(i);
-          this.opens.splice(i, 1);
-          self.stack.splice(i, 1);
-          this.tree?.lifted?.(o);
-          at--;
-        }
-        this.dropContext(at);
-        this.opens.splice(at, 1);
-        self.stack.splice(at, 1);
-        this.removeEntry(fe);
-        this.tree?.lifted?.(chainIndex);
-        this.restack();
-        // The last round of the browser's outer loop has no furthest block below the clone of the formatting element, so
-        // it pops every element from the top of the stack down to the clone: what the innermost container or the
-        // innermost special element opened inside it holds is closed, and a formatting element among them stays on the
-        // list to be opened again (0.2.55, K1; up to 0.2.54 the elements opened inside the container stayed open, and
-        // "<b>", "- a", "<cite>", "</b>", "b" hid the b text). The outer loop runs 8 rounds at most, so a stack with
-        // eight special elements or more never reaches that round and keeps them.
-        if (specials < 8 && this.containerDepth !== null) {
-          let keep = this.containerDepth();
-          for (let i = 0; i < this.opens.length - keep; i++) {
-            if (isSpecial(this.opens[i]!)) {
-              keep = this.opens.length - i;
-              break;
-            }
-          }
-          while (this.opens.length > keep) self.popElement(true);
-        }
-        return true;
+        return this.openContainerDepths !== null && this.tree !== null ? this.adoptWithContainers(subject, outer) : true;
       }
       const moves = fb !== -1 && this.tree !== null && this.opens.length <= this.depthCap && !this.opens.slice(0, f + 1).some((o) => o.foreign) && !blocked;
       if (fb === -1 || !moves) {
@@ -1012,6 +1121,176 @@ export class EndTagParser extends Parser {
       }
       this.adopt(fe, f, fb);
     }
+    return true;
+  }
+
+  /** Runs the remaining rounds (up to 8 total) of the WHATWG adoption agency on an interleaved chain of open HTML
+   * wrappers and open Markdown containers (lists, list items, blockquotes), keeping container depths and open
+   * wrappers in sync across special HTML wrappers and containers alike. */
+  private adoptWithContainers(subject: string, startOuter: number): boolean {
+    type ChainItem = { kind: 'open'; open: Open } | { kind: 'container'; cid: number };
+    const self = this as unknown as Internals;
+    const tree = this.tree!;
+    const depths = this.openContainerDepths!();
+    const chain: ChainItem[] = [];
+    const opensOut = this.opens.slice().reverse();
+    let ci = 0;
+    for (let i = 0; i < opensOut.length; i++) {
+      for (; ci < depths.length && depths[ci]! <= i; ci++) chain.push({ kind: 'container', cid: ci });
+      chain.push({ kind: 'open', open: opensOut[i]! });
+    }
+    for (; ci < depths.length; ci++) chain.push({ kind: 'container', cid: ci });
+
+    const inChainTable = (k: number): boolean => {
+      for (let j = k - 1; j >= 0; j--) {
+        const it = chain[j]!;
+        if (it.kind !== 'open' || it.open.foreign) return false;
+        if (it.open.name === 'table') return true;
+        if (!TABLE_PATH_TAGS.has(it.open.name)) return false;
+      }
+      return false;
+    };
+
+    const boundedAbove = (feAt: number): boolean => {
+      for (let k = chain.length - 1; k > feAt; k--) {
+        const it = chain[k]!;
+        if (it.kind !== 'open') continue;
+        const o = it.open;
+        const ns = this.bnsOf(o);
+        if (ns !== 0) {
+          if (foreignSpecial(o.name, ns)) return true;
+          continue;
+        }
+        if (TABLE_ONLY_BOUNDARY_TAGS.has(o.name) && !inChainTable(k)) continue;
+        if (SCOPE_BOUNDARY_TAGS.has(o.name)) return true;
+      }
+      return false;
+    };
+
+    const syncChain = (): void => {
+      const kept = new Set<Open>();
+      for (const it of chain) if (it.kind === 'open') kept.add(it.open);
+      for (let i = this.opens.length - 1; i >= 0; i--) {
+        if (!kept.has(this.opens[i]!)) this.dropContext(i);
+      }
+      this.opens.length = 0;
+      self.stack.length = 0;
+      for (let i = chain.length - 1; i >= 0; i--) {
+        const it = chain[i]!;
+        if (it.kind === 'open') {
+          this.opens.push(it.open);
+          self.stack.push(it.open.name);
+        }
+      }
+      const newDepths: number[] = [];
+      let openCount = 0;
+      for (const it of chain) {
+        if (it.kind === 'open') openCount++;
+        else newDepths.push(openCount);
+      }
+      tree.setContainerDepths?.(newDepths);
+      this.restack();
+    };
+
+    for (let round = startOuter; round < 8; round++) {
+      const fe = this.lastEntry(subject);
+      if (fe === null) {
+        syncChain();
+        return round > 0;
+      }
+      if (fe.open === null) {
+        this.removeEntry(fe);
+        syncChain();
+        return true;
+      }
+      const feAt = chain.findIndex((it) => it.kind === 'open' && it.open === fe.open);
+      if (feAt === -1 || boundedAbove(feAt)) {
+        syncChain();
+        return true;
+      }
+      let fbAt = -1;
+      let hasForeign = false;
+      for (let k = feAt + 1; k < chain.length; k++) {
+        const it = chain[k]!;
+        if (it.kind === 'open' && it.open.foreign) hasForeign = true;
+        if (fbAt === -1 && (it.kind === 'container' || isSpecial(it.open))) fbAt = k;
+      }
+      let openLen = 0;
+      for (const it of chain) if (it.kind === 'open') openLen++;
+      if (fbAt === -1 || openLen > this.depthCap || hasForeign) {
+        syncChain();
+        const fNow = this.opens.indexOf(fe.open);
+        if (fNow !== -1) for (let i = 0; i <= fNow; i++) self.popElement(i < fNow);
+        this.removeEntry(fe);
+        return true;
+      }
+      const fbItem = chain[fbAt]!;
+      const common = chain[feAt - 1];
+      let bookmark = this.afe.indexOf(fe);
+      let lastItem: ChainItem = fbItem;
+      let n = fbAt;
+      for (let inner = 1; ; inner++) {
+        n--;
+        // Every item strictly between feAt and fbAt is kind === 'open' because fbAt is the first container or special.
+        const item = chain[n] as { kind: 'open'; open: Open };
+        const node = item.open;
+        if (node === fe.open) break;
+        if (inner > 3 && node.entry !== null) {
+          const at = this.afe.indexOf(node.entry);
+          if (at !== -1) {
+            this.afe.splice(at, 1);
+            this.uncount(node.entry);
+            if (at < bookmark) bookmark--;
+          }
+          node.entry = null;
+        }
+        if (node.entry === null) {
+          if (tree.liftedNode !== undefined) {
+            const innerW: unknown[] = [];
+            const innerC: number[] = [];
+            for (let j = n + 1; j < chain.length; j++) {
+              const post = chain[j]!;
+              if (post.kind === 'open') innerW.push(post.open.node);
+              else innerC.push(post.cid);
+            }
+            tree.liftedNode(node.node, innerW, innerC);
+          }
+          chain.splice(n, 1);
+          continue;
+        }
+        const clone: Open = { name: node.name, attribs: node.attribs, node: tree.create(node.name, { ...node.attribs }), foreign: false, entry: node.entry, marker: false };
+        node.entry.open = clone;
+        node.entry = null;
+        const cloneItem: ChainItem = { kind: 'open', open: clone };
+        chain[n] = cloneItem;
+        if (lastItem === fbItem) bookmark = this.afe.indexOf(clone.entry!) + 1;
+        if (lastItem.kind === 'open') tree.append(lastItem.open.node, clone.node);
+        lastItem = cloneItem;
+      }
+      const commonNode = common?.kind === 'open' ? common.open.node : undefined;
+      if (lastItem.kind === 'open') tree.append(lastItem.open.node, commonNode);
+      const adopted: Open = { name: fe.name, attribs: fe.attribs, node: tree.create(fe.name, { ...fe.attribs }), foreign: false, entry: null, marker: false };
+      if (fbItem.kind === 'open') {
+        tree.moveChildren(fbItem.open.node, adopted.node);
+        tree.append(adopted.node, fbItem.open.node);
+      }
+      const entry: Entry = { name: fe.name, attribs: fe.attribs, key: fe.key, open: adopted, scope: fe.scope };
+      adopted.entry = entry;
+      const old = this.afe.indexOf(fe);
+      if (old !== -1) {
+        this.afe.splice(old, 1);
+        if (old < bookmark) bookmark--;
+      } else entry.scope.set(entry.key, (entry.scope.get(entry.key) ?? 0) + 1);
+      this.afe.splice(Math.max(0, Math.min(bookmark, this.afe.length)), 0, entry);
+      const feOpen = fe.open;
+      feOpen.entry = null;
+      const feCur = chain.findIndex((it) => it.kind === 'open' && it.open === feOpen);
+      if (feCur !== -1) chain.splice(feCur, 1);
+      fe.open = null;
+      const fbCur = chain.indexOf(fbItem);
+      chain.splice(fbCur + 1, 0, { kind: 'open', open: adopted });
+    }
+    syncChain();
     return true;
   }
 
@@ -1041,6 +1320,9 @@ export class EndTagParser extends Parser {
         node.entry = null;
       }
       if (node.entry === null) {
+        if (tree.liftedNode !== undefined) {
+          tree.liftedNode(node.node, chain.slice(n + 1).map((o) => o.node), []);
+        }
         chain.splice(n, 1);
         continue;
       }
@@ -1099,15 +1381,7 @@ export class EndTagParser extends Parser {
    */
   private mixedForeign(): boolean {
     if (this.mixedRoots === 0) return false;
-    for (let i = 0; i < this.opens.length; i++) {
-      const o = this.opens[i]!;
-      if (!o.foreign) {
-        if (BREAKOUT_TAGS.has(o.name)) return false;
-        continue;
-      }
-      if (o.mixed === true) return true;
-    }
-    return false;
+    return this.realTop()?.sMixed === true;
   }
 
   /** Whether `name` is an mglyph or malignmark start tag whose parent, the current node of the handler (it has not
@@ -1116,7 +1390,7 @@ export class EndTagParser extends Parser {
   private mathGlyph(name: string): boolean {
     if (name !== 'mglyph' && name !== 'malignmark') return false;
     // The placeholder of onopentagname stands on top while htmlparser2 reads the tag.
-    const parent = this.opens[0] === PLACEHOLDER_OPEN ? this.opens[1] : this.opens[0];
+    const parent = this.realTop();
     return parent !== undefined && parent.foreign && parent.ns === 2 && MATH_TEXT_POINTS.has(parent.name) && (this as unknown as Internals).foreignContext[0] === 0;
   }
 
@@ -1136,51 +1410,219 @@ export class EndTagParser extends Parser {
     return BREAKOUT_TAGS.has(name) && this.inForeign();
   }
 
-  /** The open element names `stack` (innermost first, aligned with this.opens) as a browser has them: an element a
-   * browser has in HTML keeps its name, the outermost element of a run in svg or math is named svg or math, an
-   * integration point desc (SVG) or mtext (MathML), and any other element in svg or math #foreign, so that the
-   * name-based table rules read the stack in the namespaces a browser gives it, also while svg and math are open inside
-   * each other. */
-  private browserNames(stack: readonly string[]): string[] {
-    const memo = this.namesMemo;
-    const own = stack === (this as unknown as Internals).stack;
-    if (own && memo !== null && memo.version === this.stackVersion && memo.length === stack.length) return memo.names;
-    const names = stack.map((n, i) => {
-      const open = this.opens[i];
-      if (open === undefined || open === PLACEHOLDER_OPEN) return n;
-      if (open.bname !== undefined) return open.bname;
-      const name = this.browserName(n, i, open);
-      // Kept for an element of svg or math only, whose name on the stack never changes (the form rule renames an open HTML
-      // form for a while); an annotation-xml learns at the end of its start tag whether it is an integration point.
-      if (open.pending !== true && this.bnsOf(open) !== 0) open.bname = name;
-      return name;
-    });
-    if (own) this.namesMemo = { version: this.stackVersion, length: stack.length, names };
-    return names;
-  }
-
-  /** The name browserNames gives the open element `open`, named `n`, at `i` of the stack. */
-  private browserName(n: string, i: number, open: Open): string {
-    const ns = this.bnsOf(open);
-    if (ns === 0) return n;
-    if (this.bpointOf(open)) return ns === 1 ? 'desc' : 'mtext';
-    let j = i + 1;
-    while (this.opens[j] === PLACEHOLDER_OPEN) j++;
-    const parent = this.opens[j];
-    if (parent === undefined || this.bnsOf(parent) === 0 || this.bpointOf(parent)) return ns === 1 ? 'svg' : 'math';
-    return FOREIGN_NAME;
-  }
-
-  /** Whether a browser ignores the start tag `name` of a table part here (strayTablePart over browserNames). With svg or
-   * math open the answer, which does not depend on which table part it is, is kept while the stack stays as it is. */
-  private strayPart(name: string): boolean {
+  private breakOutForeign(): void {
     const self = this as unknown as Internals;
-    if (this.foreignRoots === 0) return strayTablePart(self.stack, name, true);
+    if (this.mixedForeign()) {
+      // With svg and math open inside each other, by the namespaces a browser gives them (check round 10 of 0.2.55).
+      for (let n = this.browserForeignTop(); n > 0; n--) self.popElement(true);
+    } else while (this.opens.length > 0 && this.isInForeignContext()) self.popElement(true);
+  }
+
+  private hasFontBreakoutAttr(attribs: Record<string, string> | null): boolean {
+    return attribs !== null && (Object.hasOwn(attribs, 'color') || Object.hasOwn(attribs, 'face') || Object.hasOwn(attribs, 'size'));
+  }
+
+  private realTop(): Open | undefined {
+    return this.opens[0] === PLACEHOLDER_OPEN ? this.opens[1] : this.opens[0];
+  }
+
+  private realBelow(start: number): Open | undefined {
+    const o = this.opens[start];
+    return o === PLACEHOLDER_OPEN ? this.opens[start + 1] : o;
+  }
+
+  /** Recomputes O(1) bottom-up stack summary fields for `o` resting directly on top of `below`. */
+  private syncSummary(o: Open, below: Open | undefined): void {
+    const depth = below === undefined ? 0 : below.sDepth! + 1;
+    o.sDepth = depth;
+    const ns = this.bnsOf(o);
+    const point = this.bpointOf(o);
+    const bn = ns === 0
+      ? o.name
+      : point
+        ? (ns === 1 ? 'desc' : 'mtext')
+        : (below === undefined || this.bnsOf(below) === 0 || this.bpointOf(below))
+          ? (ns === 1 ? 'svg' : 'math')
+          : FOREIGN_NAME;
+    o.sBname = bn;
+    o.sMixed = (!o.foreign && BREAKOUT_TAGS.has(o.name))
+      ? false
+      : (o.foreign && o.mixed === true)
+        ? true
+        : (below?.sMixed ?? false);
+    o.sHtmlTemplate = (o.name === 'template' && ns === 0) || (below?.sHtmlTemplate === true);
+    o.sFormTemplate = (o.name === 'template' && !o.foreign) || (below?.sFormTemplate === true);
+    const bbn = below?.sBname;
+    const inTbl = below !== undefined && (bbn === 'table' || (TABLE_PATH_TAGS.has(bbn!) && below.sInTable === true));
+    o.sInTable = inTbl;
+    o.sTableHeadOrFoot = inTbl && (bn === 'thead' || bn === 'tfoot' || (TABLE_PATH_TAGS.has(bn) && (below?.sTableHeadOrFoot ?? false)));
+    o.sTableNoTpl = bn === 'table' ? true : bn === 'template' ? false : (below?.sTableNoTpl ?? false);
+    const bInt = below?.sIntState ?? 0;
+    o.sIntState = (bn === 'svg' || bn === 'math')
+      ? (bInt === 0 ? 1 : 2)
+      : FOREIGN_SPECIAL_TAGS.has(bn)
+        ? (bInt === 2 ? 2 : 0)
+        : bInt;
+    if (bn === 'template') {
+      o.sMode = null;
+      o.sModeAt = depth;
+    } else if (bn === 'select') {
+      o.sMode = below?.sTableNoTpl === true ? 'select' : null;
+      o.sModeAt = depth;
+    } else if (bn === 'table') {
+      o.sMode = 'table';
+      o.sModeAt = depth;
+    } else if (bn === 'html' || bn === 'body') {
+      o.sMode = 'body';
+      o.sModeAt = depth;
+    } else if (inTbl && (bn === 'td' || bn === 'th')) {
+      o.sMode = 'cell';
+      o.sModeAt = depth;
+    } else if (inTbl && bn === 'tr') {
+      o.sMode = 'row';
+      o.sModeAt = depth;
+    } else if (inTbl && (bn === 'tbody' || bn === 'thead' || bn === 'tfoot')) {
+      o.sMode = 'group';
+      o.sModeAt = depth;
+    } else if (inTbl && bn === 'caption') {
+      o.sMode = 'caption';
+      o.sModeAt = depth;
+    } else if (inTbl && bn === 'colgroup') {
+      o.sMode = 'colgroup';
+      o.sModeAt = depth;
+    } else if (below !== undefined) {
+      o.sMode = below.sMode!;
+      o.sModeAt = below.sModeAt!;
+    } else {
+      o.sMode = 'body';
+      o.sModeAt = -1;
+    }
+    o.sStrayNull = bn === 'template' ? false : bn === 'select' ? true : (below?.sStrayNull ?? false);
+    o.sForeignDepth = (bn === 'svg' || bn === 'math') ? depth : (below?.sForeignDepth ?? -1);
+    o.sTableDepth = bn === 'table' ? depth : (below?.sTableDepth ?? -1);
+    o.sTrBeforeTable = bn === 'tr' ? true : TABLE_SCOPE_BOUNDARY_TAGS.has(bn) ? false : (below?.sTrBeforeTable ?? false);
+    o.sTbodyBeforeTable = bn === 'tbody' ? true : TABLE_SCOPE_BOUNDARY_TAGS.has(bn) ? false : (below?.sTbodyBeforeTable ?? false);
+    if (bn === 'p') o.sPDepth = depth;
+    else if (paragraphStop(bn) || bn === 'svg' || bn === 'math') o.sPDepth = -1;
+    else if (TABLE_ONLY_BOUNDARY_TAGS.has(bn) && !inTbl) o.sPDepth = below?.sPDepth ?? -1;
+    else if (bn === 'button' || SCOPE_BOUNDARY_TAGS.has(bn)) o.sPDepth = -1;
+    else o.sPDepth = below?.sPDepth ?? -1;
+  }
+
+  /** Rebuilds bottom-up summaries across the whole stack after non-LIFO restacking (adoption, detached form, removeOpen). */
+  private resyncAll(): void {
+    let below: Open | undefined;
+    for (let i = this.opens.length - 1; i >= 0; i--) {
+      const o = this.opens[i]!;
+      if (o === PLACEHOLDER_OPEN) continue;
+      this.syncSummary(o, below);
+      below = o;
+    }
+  }
+
+  private paragraphPopsFast(from: number, quirks: boolean): number {
+    if (quirks) return from;
+    const fromOpen = this.opens[from];
+    if (fromOpen === undefined) return from;
+    const pd = fromOpen.sPDepth ?? -1;
+    if (pd < 0) return from;
+    return this.opens[0]!.sDepth! - pd + 1;
+  }
+
+  private tableStartPopsFast(name: string, quirks = false): number | null {
+    const len = this.opens.length;
+    const topDepth = len === 0 ? -1 : this.opens[0]!.sDepth!;
+    let pops = 0;
+    for (;;) {
+      const fromOpen = pops < len ? this.opens[pops] : undefined;
+      const mode = fromOpen === undefined ? 'body' : fromOpen.sMode!;
+      if (mode === null) return pops > 0 ? pops : null;
+      const mAtDepth = fromOpen === undefined ? -1 : fromOpen.sModeAt!;
+      const mAt = mAtDepth < 0 ? len : topDepth - mAtDepth;
+      const mBelow = mAt + 1 < len ? this.opens[mAt + 1] : undefined;
+      if (mBelow !== undefined && (mBelow.sIntState ?? 0) !== 0) return pops > 0 ? pops : null;
+      const foreign = fromOpen !== undefined && (fromOpen.sForeignDepth ?? -1) > mAtDepth;
+      if (foreign) {
+        const tableLevel = mode === 'table' || mode === 'group' || mode === 'row' || mode === 'colgroup';
+        const cellLevel = (mode === 'cell' || mode === 'caption') && name !== 'table';
+        if (!tableLevel && !cellLevel && mode !== 'body') return pops > 0 ? pops : null;
+      }
+      const before = pops;
+      switch (mode) {
+        case 'select': {
+          if (name === 'table') {
+            const below = mBelow === undefined ? 'body' : mBelow.sMode;
+            if (below !== 'table' && below !== 'group' && below !== 'row') return this.paragraphPopsFast(pops, quirks);
+          }
+          pops = mAt + 1;
+          break;
+        }
+        case 'body':
+          if (name === 'table') return this.paragraphPopsFast(pops, quirks);
+          return pops > 0 ? pops : null;
+        case 'table':
+          if (name !== 'table') return mAt;
+          pops = mAt + 1;
+          break;
+        case 'group':
+        case 'row': {
+          const isInnerTarget = mode === 'group' ? (name === 'tr' || name === 'td' || name === 'th') : (name === 'td' || name === 'th');
+          if (isInnerTarget) return mAt;
+          if (name === 'table') {
+            const mOpen = this.opens[mAt]!;
+            const td = mOpen.sTableDepth ?? -1;
+            pops = td < 0 ? 0 : (topDepth - td + 1);
+          } else {
+            pops = mAt + 1;
+          }
+          break;
+        }
+        case 'cell':
+        case 'caption':
+          if (name === 'table') return this.paragraphPopsFast(pops, quirks);
+          pops = mAt + 1;
+          break;
+        case 'colgroup':
+          if (name === 'col') return mAt;
+          pops = mAt + 1;
+          break;
+      }
+      if (pops <= before) return before > 0 ? before : null;
+    }
+  }
+
+  private impliedEndPopsFast(name: string): number | null {
+    if (name !== 'tr' && name !== 'tbody') return null;
+    if (this.foreignRoots > 0) {
+      const self = this as unknown as Internals;
+      for (let i = 0; i < this.opens.length && this.foreignAt(i) !== 0; i++) {
+        if (self.stack[i] === name) return null;
+      }
+    }
+    const top = this.realTop();
+    if (top === undefined || top.sMode === null || top.sMode === 'select') return null;
+    if (top.sMode !== 'cell' && (top.sMode !== 'row' || name !== 'tbody')) return null;
+    const len = this.opens.length;
+    const topDepth = top.sDepth!;
+    if (name === 'tr' ? top.sTrBeforeTable === true : top.sTbodyBeforeTable === true) return null;
+    const mAt = topDepth - top.sModeAt!;
+    const mOpen = this.opens[mAt]!;
+    const td = mOpen.sTableDepth ?? -1;
+    if (td < 0) return null;
+    if (name === 'tr') return mAt + 1;
+    const mBelow = mAt + 1 < len ? this.opens[mAt + 1] : undefined;
+    if (mBelow !== undefined && mBelow.sTableHeadOrFoot === true) return null;
+    return topDepth - td;
+  }
+
+  /** Whether a browser ignores the start tag `name` of a table part here, read in O(1) from stack summary fields. */
+  private strayPart(name: string): boolean {
     if (name === 'table' || !TABLE_START_TAGS.has(name)) return false;
-    const names = this.browserNames(self.stack);
-    const memo = this.namesMemo!;
-    if (memo.stray === undefined) memo.stray = strayTablePart(names, name, true);
-    return memo.stray;
+    const top = this.realTop();
+    if (top === undefined) return true;
+    const mode = top.sMode;
+    if (mode !== null) return mode === 'body';
+    return top.sStrayNull === true;
   }
 
   /** Whether the current node is in svg or math outside an integration point. While svg and math are open inside each
@@ -1189,7 +1631,7 @@ export class EndTagParser extends Parser {
    * 0.2.55). Otherwise it is htmlparser2's own reading. */
   private inForeign(): boolean {
     if (!this.mixedForeign()) return this.isInForeignContext();
-    const top = this.opens[0] === PLACEHOLDER_OPEN ? this.opens[1] : this.opens[0];
+    const top = this.realTop();
     return top !== undefined && this.bnsOf(top) !== 0 && !this.bpointOf(top);
   }
 }
@@ -1207,6 +1649,12 @@ interface Internals {
   cbs: { onopentagname?(name: string): void; onopentag?(name: string, attribs: Record<string, string>, implied: boolean): void };
   foreignContext: number[];
 }
+
+// HTML void element names in htmlparser2 12.0.0; inside svg or math they are ordinary non-void foreign elements.
+const HTML_VOID_TAGS = new Set([
+  'area', 'base', 'basefont', 'br', 'col', 'command', 'embed', 'frame', 'hr',
+  'img', 'input', 'isindex', 'keygen', 'link', 'meta', 'param', 'source', 'track', 'wbr',
+]);
 
 // The names htmlparser2 pushes a foreign context for, with its case for foreignObject inside svg.
 const INTEGRATION_NAMES = new Set(['mi', 'mo', 'mn', 'ms', 'mtext', 'annotation-xml', 'foreignObject', 'desc', 'title']);
@@ -1295,7 +1743,92 @@ function entryKey(name: string, attribs: Record<string, string>): string {
   return key;
 }
 
-const PLACEHOLDER_OPEN: Open = { name: ' table start', attribs: {}, node: null, foreign: false, entry: null, marker: false };
+const EMPTY_ATTRIBS: Record<string, string> = {};
+
+/** Creates an Open record with a fixed property layout so summary updates stay monomorphic. */
+function makeOpen(
+  name: string,
+  foreign: boolean,
+  ns: number,
+  pending: boolean | undefined,
+  context: boolean | undefined,
+  mixed: boolean | undefined,
+  bns: number,
+  bpoint: boolean,
+  fontForeign: boolean | undefined,
+  foreignVoid: boolean | undefined,
+  openStart: number | undefined,
+): Open {
+  return {
+    name, attribs: EMPTY_ATTRIBS, node: null, foreign, ns, entry: null, marker: false,
+    pending, context, mixed, bns, bpoint, fontForeign, foreignVoid, openStart,
+    sDepth: 0, sBname: name, sMixed: false, sHtmlTemplate: false, sFormTemplate: false,
+    sInTable: false, sTableHeadOrFoot: false, sTableNoTpl: false, sIntState: 0,
+    sMode: 'body', sModeAt: -1, sStrayNull: false, sForeignDepth: -1, sTableDepth: -1,
+    sTrBeforeTable: false, sTbodyBeforeTable: false, sPDepth: -1,
+  };
+}
+
+const PLACEHOLDER_OPEN: Open = makeOpen(' table start', false, 0, undefined, undefined, undefined, 0, false, undefined, undefined, undefined);
+
+// Mirrors htmlparser2 12.0.0 Parser.js openImpliesClose so onopentagname skips PLACEHOLDER unshift/splice when htmlparser2
+// cannot implicitly pop self.stack[0]. Pinned to htmlparser2 12.0.0 alongside the other internal hooks.
+const HP2_FORM_TAGS = new Set(['input', 'option', 'optgroup', 'select', 'button', 'datalist', 'textarea']);
+const HP2_P_TAG = new Set(['p']);
+const HP2_HEADING_TAGS = new Set(['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p']);
+const HP2_TABLE_SECTION_TAGS = new Set(['thead', 'tbody']);
+const HP2_DDT_TAGS = new Set(['dd', 'dt']);
+const HP2_RTP_TAGS = new Set(['rt', 'rp']);
+const HTMLPARSER2_OPEN_IMPLIES_CLOSE: ReadonlyMap<string, ReadonlySet<string>> = new Map<string, ReadonlySet<string>>([
+  ['tr', new Set(['tr', 'th', 'td'])],
+  ['th', new Set(['th'])],
+  ['td', new Set(['thead', 'th', 'td'])],
+  ['body', new Set(['head', 'link', 'script'])],
+  ['a', new Set(['a'])],
+  ['li', new Set(['li'])],
+  ['p', HP2_P_TAG],
+  ['h1', HP2_HEADING_TAGS],
+  ['h2', HP2_HEADING_TAGS],
+  ['h3', HP2_HEADING_TAGS],
+  ['h4', HP2_HEADING_TAGS],
+  ['h5', HP2_HEADING_TAGS],
+  ['h6', HP2_HEADING_TAGS],
+  ['select', HP2_FORM_TAGS],
+  ['input', HP2_FORM_TAGS],
+  ['output', HP2_FORM_TAGS],
+  ['button', HP2_FORM_TAGS],
+  ['datalist', HP2_FORM_TAGS],
+  ['textarea', HP2_FORM_TAGS],
+  ['option', new Set(['option'])],
+  ['optgroup', new Set(['optgroup', 'option'])],
+  ['dd', HP2_DDT_TAGS],
+  ['dt', HP2_DDT_TAGS],
+  ['address', HP2_P_TAG],
+  ['article', HP2_P_TAG],
+  ['aside', HP2_P_TAG],
+  ['blockquote', HP2_P_TAG],
+  ['details', HP2_P_TAG],
+  ['div', HP2_P_TAG],
+  ['dl', HP2_P_TAG],
+  ['fieldset', HP2_P_TAG],
+  ['figcaption', HP2_P_TAG],
+  ['figure', HP2_P_TAG],
+  ['footer', HP2_P_TAG],
+  ['form', HP2_P_TAG],
+  ['header', HP2_P_TAG],
+  ['hr', HP2_P_TAG],
+  ['main', HP2_P_TAG],
+  ['nav', HP2_P_TAG],
+  ['ol', HP2_P_TAG],
+  ['pre', HP2_P_TAG],
+  ['section', HP2_P_TAG],
+  ['table', HP2_P_TAG],
+  ['ul', HP2_P_TAG],
+  ['rt', HP2_RTP_TAGS],
+  ['rp', HP2_RTP_TAGS],
+  ['tbody', HP2_TABLE_SECTION_TAGS],
+  ['tfoot', HP2_TABLE_SECTION_TAGS],
+]);
 
 // The elements that bound the scope an end tag searches in HTML ("has an element in scope"). A browser ignores an end
 // tag such as </div>, </section> or </span> when one of them is open inside the element of that name; htmlparser2 pops
@@ -1306,6 +1839,8 @@ const PLACEHOLDER_OPEN: Open = { name: ' table start', attribs: {}, node: null, 
  * an integration point (0.2.55). A tr, td or caption there is no part of a table, and the readers of the tree ask this,
  * because the tree itself carries no namespace. */
 export const FOREIGN_NODES = new WeakSet<object>();
+/** The foreign namespace (1 SVG, 2 MathML) of each node in FOREIGN_NODES. */
+export const FOREIGN_NS = new WeakMap<object, number>();
 
 const FOREIGN_NAME = '#foreign';
 
@@ -1340,7 +1875,7 @@ const TABLE_SCOPE_BOUNDARY_TAGS = new Set(['html', 'table', 'template']);
 // line break, and </body>, </html> and </form> have rules of their own. </select> is read with the scope rule and
 // </option> and </optgroup> as "any other end tag" (0.2.54): "<select>a<object></select>b" keeps b in the object, and
 // "<option>a<div></option>b" keeps b in the div. Up to 0.2.53 htmlparser2 popped to the element of that name.
-const OTHER_RULE_TAGS = new Set(['template', 'colgroup', 'col', 'br', 'body', 'html', 'head', 'form', 'frameset']);
+const OTHER_RULE_TAGS = new Set(['template', 'colgroup', 'col', 'br', 'body', 'html', 'head', 'frameset']);
 
 // End tags with a rule of their own in the "in body" insertion mode; every other name is read as "any other end tag",
 // which a browser ignores when a special element is open inside the element of that name (0.2.54): "<span>a<div>b
@@ -1384,6 +1919,11 @@ const FOREIGN_SPECIAL_TAGS = new Set(['mi', 'mo', 'mn', 'ms', 'mtext', 'annotati
  * (0.2.55, the lift of EndTagParser.adoption). */
 export function liftsAcross(name: string): boolean {
   return !SPECIAL_TAGS.has(name) && !FORMATTING_TAGS.has(name) && name !== 'svg' && name !== 'math';
+}
+
+/** Whether HTML element `name` belongs to the special category (used by adoption agency furthest block selection). */
+export function isSpecialTag(name: string): boolean {
+  return SPECIAL_TAGS.has(name);
 }
 
 function isSpecial(open: Open): boolean {
@@ -1457,15 +1997,16 @@ function headingInScope(open: readonly string[]): number | null {
  * browser keeps it inside the template. A formatting element's end tag runs the adoption agency in EndTagParser.
  */
 export function scopeIgnoresEndTag(open: readonly string[], name: string, foreignAt?: (i: number) => number, foreignOpen?: boolean): boolean {
-  if ((name === 'colgroup' || name === 'col') && foreignAt !== undefined && (foreignOpen ?? hasForeign(open))) {
+  if (name === 'colgroup' || name === 'col') {
     // A browser walks from the current node through the elements of svg or math, and one of that name is popped to.
-    // At the first HTML element the HTML rules read it, which never close an element in svg or math: in
-    // "<math><colgroup><mo><div><colgroup></colgroup>" the end tag is ignored, where htmlparser2 closed the colgroup of
-    // MathML with the div (check round 10 of 0.2.55). An HTML element of that name is left to htmlparser2, as before.
+    // At the first HTML element the HTML "in column group" rules read it: </colgroup> closes only when the current
+    // node is colgroup and </col> is ignored, never closing an element in svg or math (as in
+    // "<math><colgroup><mo><div><colgroup></colgroup>", check round 10 of 0.2.55).
     let i = 0;
-    for (; i < open.length && foreignAt(i) !== 0; i++) if (open[i] === name) return false;
-    for (; i < open.length; i++) if (foreignAt(i) === 0 && open[i] === name) return false;
-    return true;
+    if (foreignAt !== undefined && (foreignOpen ?? hasForeign(open))) {
+      for (; i < open.length && foreignAt(i) !== 0; i++) if (open[i] === name) return false;
+    }
+    return !(name === 'colgroup' && i === 0 && open[0] === 'colgroup');
   }
   if (OTHER_RULE_TAGS.has(name)) return false;
   if (foreignOpen ?? hasForeign(open)) return foreignAt === undefined ? false : foreignIgnoresEndTag(open, name, foreignAt);
@@ -1564,7 +2105,7 @@ const NO_RECONSTRUCT_TAGS = new Set([
 ]);
 
 // Elements whose content is text a browser inserts as it stands, with no formatting element opened for it.
-const RAW_TEXT_TAGS = new Set(['script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes']);
+export const RAW_TEXT_TAGS: ReadonlySet<string> = new Set(['script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes']);
 
 // A character that is not HTML white space.
 const NON_SPACE = /[^\t\n\f\r ]/;
@@ -1611,6 +2152,15 @@ export function blockStartPops(open: readonly string[], name: string, foreignAt?
 function paragraphStop(n: string): boolean {
   return P_CLOSING_TAGS.has(n) || n === 'select' || n === 'template';
 }
+
+// HTML tag names that affect stack summary fields beyond sDepth, sBname and sPDepth in plain body mode.
+const SUMMARY_COMPLEX_HTML_TAGS = new Set(['template', 'select', 'table', 'html', 'body', 'svg', 'math', 'tr', 'tbody']);
+// Non-p HTML tag names that reset sPDepth to -1 when opened outside a table.
+const P_RESET_PLAIN_TAGS = new Set([
+  ...P_CLOSING_TAGS,
+  'button',
+  ...[...SCOPE_BOUNDARY_TAGS].filter((t) => !TABLE_ONLY_BOUNDARY_TAGS.has(t)),
+]);
 
 /** How many elements a browser pops for a <li>, <dd> or <dt> start tag: an open list item of the same kind (li, or dd
  * and dt) with everything open inside it, found from the current node past elements that are not special, as in
@@ -1718,11 +2268,16 @@ export function tableStartPops(open: readonly string[], name: string, quirks = f
     }
     const before = pops;
     switch (m.mode) {
-      case 'select':
-        // A table start tag opens inside a select in a table, and a table part's start tag ends the select (0.2.54).
-        if (name === 'table') return paragraphPops(open, pops, quirks);
+      case 'select': {
+        // A table start tag closes a select foster-parented in table, row-group or row mode;
+        // in a cell or caption it opens inside the select (Chrome 156, HTML customizable select).
+        if (name === 'table') {
+          const below = tableModeAt(open, m.at + 1)?.mode;
+          if (below !== 'table' && below !== 'group' && below !== 'row') return paragraphPops(open, pops, quirks);
+        }
         pops = m.at + 1;
         break;
+      }
       case 'body':
         if (name === 'table') return paragraphPops(open, pops, quirks);
         return pops > 0 ? pops : null;

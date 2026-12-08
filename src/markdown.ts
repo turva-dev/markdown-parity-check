@@ -8,7 +8,7 @@ import type { Construct, Extension, TokenizeContext } from 'micromark-util-types
 import type { Block, Extraction, ExtractionIssue, Link, ListInfo } from './model.js';
 import { BLOCK_TAGS, extractHtml, HtmlDepthError, MAX_NESTING_DEPTH, opensExcludedSubtree } from './html.js';
 import { Parser } from 'htmlparser2';
-import { blockStartPops, CONTAINER_PLACEHOLDER, EndTagParser, FOREIGN_NODES, FORMATTING_TAGS, liftsAcross, parseHtmlDocument, putsMarker, readsAsAnyOther, SCOPE_BOUNDARY_TAGS, scopeIgnoresEndTag, tableStartPops, type TreeOps } from './endtag.js';
+import { blockStartPops, CONTAINER_PLACEHOLDER, EndTagParser, FOREIGN_NODES, FOREIGN_NS, FORMATTING_TAGS, isSpecialTag, liftsAcross, parseHtmlDocument, putsMarker, RAW_TEXT_TAGS, readsAsAnyOther, SCOPE_BOUNDARY_TAGS, scopeIgnoresEndTag, tableStartPops, type TreeOps } from './endtag.js';
 import { Element, Text, type ChildNode } from 'domhandler';
 import { bareUserinfoSpansOf, movedUserinfoSpansOf, excerpt, extractNumbers, insideHiddenUrlPart, insideUserinfoSpan, LinkTargetError, looseNormalize, markBaseMaskedLinks, MAX_LINK_TARGET_CHARS, normalizeCode, resolveHref, shownField, shownNormalize, strictNormalize, userinfoSpansOf, type UserinfoSpan } from './normalize.js';
 
@@ -102,10 +102,8 @@ interface Ctx {
  */
 interface Held {
   seq: number;
-  /** The ids of the hiding elements not yet lifted out from around the block. */
-  remaining: Set<number>;
-  /** The Markdown containers open around the block when it was read. */
-  chain: ContainerScope[];
+  /** For each hiding element id not yet lifted out, the open containers and special HTML wrappers strictly inside it. */
+  remaining: Map<number, { containers: ContainerScope[]; specials: number[] }>;
   /** Where the block and its issues stood among the ones shown. */
   at: number;
   issuesAt: number;
@@ -121,9 +119,11 @@ interface Wrapper {
   /** The element is hidden by an element that left the stack from around it and still holds it (a form a </form> took
    * off the stack, 0.2.54). A clone a browser opens of it, as a formatting element opened again, is not. */
   held?: boolean;
-  /** The id of a hiding element that a formatting element's end tag can lift out from around a Markdown container, written
-   * into the prefix as ID_MARK so that the next raw block finds it again (0.2.55). */
+  /** The id of a hiding element that a formatting element's end tag can lift out from around a Markdown container or
+   * special element, written into the prefix as ID_MARK so that the next raw block finds it again (0.2.55). */
   id?: number;
+  /** The id of a special HTML element (div, p, section, ...) opened inside a liftable hiding element. */
+  specialId?: number;
   /** The href of a visible anchor, which the blocks inside get as their link. */
   href?: string;
   /** The namespace of an element in SVG (1) or MathML (2): a b or an a there is no formatting element and is not opened
@@ -416,29 +416,7 @@ function inline(ctx: Ctx, node: PhrasingContent | Nodes, run: InlineRun): void {
       const inner: InlineRun = { text: '', links: [] };
       inlineChildren(ctx, node.children, inner, node.position?.start.line);
       const link: Link = { text: strictNormalize(inner.text), ...shownField(inner.text), rawHref: node.url, resolved: resolveHref(node.url, ctx.base) };
-      // A GFM literal autolink starts with neither [ nor <. One that GFM found inside a hidden part of another URL
-      // is compared as usual but shown masked (0.2.12). So is one that starts inside the user information of an
-      // address, scheme included, which GFM cuts at white space: the head of "https://user:pa ss@host/" is a link of
-      // its own, and so is the tail "ss@host" read as an e-mail address. The same holds for the "secret@host.example"
-      // that GFM reads out of user:secret@host.example/path, which has no scheme separator (0.2.40).
-      const at = node.position?.start.offset;
-      if (at !== undefined && ctx.source[at] !== '[' && ctx.source[at] !== '<') {
-        if (insideHiddenUrlPart(ctx.source, at)) link.masked = true;
-        else if (ctx.source.includes('//')) {
-          ctx.userinfo ??= userinfoSpansOf(ctx.source);
-          if (insideUserinfoSpan(ctx.userinfo, at)) link.masked = true;
-        }
-        if (!link.masked && ctx.source.includes('@')) {
-          ctx.bareUserinfo ??= bareUserinfoSpansOf(ctx.source);
-          if (insideUserinfoSpan(ctx.bareUserinfo, at)) link.masked = true;
-        }
-        // A link read out of a token that the report text masks as moved user information (0.2.43), as the
-        // e-mail address in ":secret@host.example/x".
-        if (!link.masked && ctx.source.includes('@')) {
-          ctx.movedUserinfo ??= movedUserinfoSpansOf(ctx.source);
-          if (insideUserinfoSpan(ctx.movedUserinfo, at)) link.masked = true;
-        }
-      }
+      if (isMaskedAutolink(ctx, node)) link.masked = true;
       run.links.push(link);
       run.links.push(...inner.links);
       run.text += inner.text;
@@ -455,7 +433,32 @@ function inline(ctx: Ctx, node: PhrasingContent | Nodes, run: InlineRun): void {
   }
 }
 
-function push(ctx: Ctx, partial: Omit<Block, 'loose' | 'numbers' | 'location'>, node: Nodes): void {
+/** Whether a Markdown link node is a GFM literal autolink inside userinfo spans that must be masked in the report. */
+function isMaskedAutolink(ctx: Ctx, node: { position?: Nodes['position'] }): boolean {
+  // A GFM literal autolink starts with neither [ nor <. One that GFM found inside a hidden part of another URL
+  // is compared as usual but shown masked (0.2.12). So is one that starts inside the user information of an
+  // address, scheme included, which GFM cuts at white space: the head of "https://user:pa ss@host/" is a link of
+  // its own, and so is the tail "ss@host" read as an e-mail address. The same holds for the "secret@host.example"
+  // that GFM reads out of user:secret@host.example/path, which has no scheme separator (0.2.40).
+  const at = node.position?.start.offset;
+  if (at === undefined || ctx.source[at] === '[' || ctx.source[at] === '<') return false;
+  if (insideHiddenUrlPart(ctx.source, at)) return true;
+  if (ctx.source.includes('//')) {
+    ctx.userinfo ??= userinfoSpansOf(ctx.source);
+    if (insideUserinfoSpan(ctx.userinfo, at)) return true;
+  }
+  if (ctx.source.includes('@')) {
+    ctx.bareUserinfo ??= bareUserinfoSpansOf(ctx.source);
+    if (insideUserinfoSpan(ctx.bareUserinfo, at)) return true;
+    // A link read out of a token that the report text masks as moved user information (0.2.43), as the
+    // e-mail address in ":secret@host.example/x".
+    ctx.movedUserinfo ??= movedUserinfoSpansOf(ctx.source);
+    if (insideUserinfoSpan(ctx.movedUserinfo, at)) return true;
+  }
+  return false;
+}
+
+function push(ctx: Ctx, partial: Omit<Block, 'loose' | 'numbers' | 'location'>, node: Nodes, skipOuterAnchors = false): void {
   const line = node.position?.start.line;
   const block: Block = {
     ...partial,
@@ -466,9 +469,11 @@ function push(ctx: Ctx, partial: Omit<Block, 'loose' | 'numbers' | 'location'>, 
   // A visible raw <a href> left open by an earlier raw HTML block links the blocks inside it, the way the HTML side
   // gives every block of a block anchor the anchor's link with the block's own text; the outermost link comes first (MP-08).
   // The anchors are those of the elements a browser places the block in (placement).
-  for (const w of placement(ctx)) {
-    const href = w.href;
-    if (href !== undefined) block.links.unshift({ text: strictNormalize(block.text), ...(block.shown !== undefined ? { shown: block.shown } : {}), rawHref: href, resolved: resolveHref(href, ctx.base) });
+  if (!skipOuterAnchors) {
+    for (const w of placement(ctx)) {
+      const href = w.href;
+      if (href !== undefined) block.links.unshift({ text: strictNormalize(block.text), ...(block.shown !== undefined ? { shown: block.shown } : {}), rawHref: href, resolved: resolveHref(href, ctx.base) });
+    }
   }
   ctx.blocks.push(block);
 }
@@ -514,6 +519,10 @@ const SILENT_TYPES = new Set<string>(['definition', 'yaml', 'toml', 'footnoteDef
 function handle(ctx: Ctx, node: RootContent, listItem?: ListInfo, tight = false): void {
   switch (node.type) {
     case 'heading': {
+      if (hasInlineHtml(node.children)) {
+        handleInlineHtmlBlock(ctx, node, `h${node.depth}`, listItem);
+        return;
+      }
       startBlock(ctx, `h${node.depth}`);
       withReopened(ctx, () => readUnlessHidden(ctx, () => {
         const run: InlineRun = { text: '', links: [] };
@@ -524,6 +533,10 @@ function handle(ctx: Ctx, node: RootContent, listItem?: ListInfo, tight = false)
       return;
     }
     case 'paragraph': {
+      if (hasInlineHtml(node.children)) {
+        handleInlineHtmlBlock(ctx, node, tight ? null : 'p', listItem);
+        return;
+      }
       // A paragraph in an item of a tight list is written without <p>; every other one, a loose list's included (0.2.54;
       // up to 0.2.53 only one outside a list), is read as a <p> start tag.
       if (!tight) startBlock(ctx, 'p');
@@ -685,6 +698,7 @@ function readEndTag(wrappers: Wrapper[], containers: ContainerScope[], name: str
  * raw table stayed open, and a later raw <table> start tag, which now ends the open table, ended it with a hidden
  * element opened after it. */
 function startTable(ctx: Ctx): void {
+  if (rawTextOpen(ctx)) return;
   breakOut(ctx);
   const pops = tableStartPops(ctx.wrappers.map((w) => w.name.toLowerCase()).reverse(), 'table');
   if (pops === null || pops === 0) return;
@@ -699,6 +713,7 @@ function startTable(ctx: Ctx): void {
  * the current node (0.2.54): a Markdown container or a reopened formatting element opened after the raw heading is the
  * current node instead and keeps it open, so the rule reads both stacks (innermostWrapper). */
 function startBlock(ctx: Ctx, name: string): void {
+  if (rawTextOpen(ctx)) return;
   breakOut(ctx);
   const pops = blockStartPops(ctx.wrappers.map((w) => w.name.toLowerCase()).reverse(), name);
   if (pops !== null && pops > 0) popWrappers(ctx, ctx.wrappers.length - pops);
@@ -785,7 +800,7 @@ const CELL_TAGS = new Set(['td', 'th', 'caption']);
  * "<p hidden><b>x" hid the next block although a browser closes the hidden paragraph and opens the b again outside it.
  */
 function reopenWrappers(ctx: Ctx): number {
-  if (ctx.afeOff.length === 0 || foreignOpen(ctx)) return 0;
+  if (ctx.afeOff.length === 0 || foreignOpen(ctx) || rawTextOpen(ctx)) return 0;
   const n = ctx.afeOff.length;
   for (const w of ctx.afeOff) ctx.wrappers.push({ ...w, held: false });
   ctx.afeOff = [];
@@ -799,7 +814,7 @@ function reopenWrappers(ctx: Ctx): number {
  * nothing is opened. */
 function boundary(ctx: Ctx): void {
   const inner = innermostWrapper(ctx);
-  if (inner !== null && inner.ns === undefined && TABLE_MODE_TAGS.has(inner.name.toLowerCase())) return;
+  if (inner !== null && inner.ns === undefined && (TABLE_MODE_TAGS.has(inner.name.toLowerCase()) || RAW_TEXT_TAGS.has(inner.name.toLowerCase()))) return;
   reopenWrappers(ctx);
 }
 
@@ -867,26 +882,22 @@ function handleRawHtml(ctx: Ctx, value: string, line: number | undefined, listIt
   // sees the same element tree a browser would and hides what a covering wrapper still holds (P07). A wrapper that
   // hides is written with the hidden attribute whatever hid it, and an anchor with its href.
   // A held wrapper is written hidden with a mark of its own, so the next stack knows a clone of it is not hidden.
+  const preWrappers = ctx.wrappers;
+  const preContainers = ctx.containers.filter((c) => !c.closed);
+  const preHiders = placementFrom(preWrappers, preContainers).filter((w) => w.covers || w.held === true);
   const prefix = ctx.wrappers.map(wrapperTag).join('');
   // The stack always follows the prefix, because a closing tag here may end an element opened earlier. The extractor
   // sees the prefix only while an open element hides content or links it: with nothing of the kind open the block is
   // read on its own, as before (a long run of unclosed visible tags costs the stack but no tree per block).
   // An open table counts as well (0.2.54): a table part's start tag in the block closes what a browser moved out of the
   // table, as in a "<div hidden>" before a "<tr>", and read on its own the block kept it open.
-  const relevant = ctx.wrappers.some((w) => w.covers || w.held === true || w.href !== undefined || w.name.toLowerCase() === 'table');
-  // The id marks of 0.2.55 are bookkeeping of the tool's own, so they do not count toward the limit, which stays where
-  // 0.2.54 drew it.
-  let marks = 0;
-  for (const w of ctx.wrappers) if (w.id !== undefined) marks += ID_MARK.length + String(w.id).length + 4;
-  ctx.wrapperWork += prefix.length - marks;
-  if (ctx.wrapperWork > MAX_RAW_WRAPPER_WORK) {
-    throw new MarkdownExtractError(`Raw HTML wrapper limit exceeded: the elements that raw HTML blocks leave open are written in front of every later block, and this document needs more than ${MAX_RAW_WRAPPER_WORK} characters of that. The comparison was not run; close the elements within the block that opens them.`);
-  }
+  const relevant = ctx.wrappers.some((w) => w.covers || w.held === true || w.href !== undefined || w.name.toLowerCase() === 'table' || w.ns === 2);
+  chargeWrapperWork(ctx, ctx.wrappers, prefix);
   // The extraction reads the block with a placeholder where a Markdown container stands among the wrappers (0.2.54), so
   // a raw heading or p start tag in a list item does not close one opened before the list, as a browser keeps it. It is
   // taken from the wrappers and containers as they stand in front of the block, before the block's own tags move them.
   const framed = relevant ? containerPrefix(ctx, prefix) : '';
-  const opened = openWrappers(prefix, value, ctx.containers, ctx.maxDepth + 8, () => ctx.nextId++, (id, index) => liftedHider(ctx, id, index));
+  const opened = openWrappers(prefix, value, ctx.containers, ctx.maxDepth + 8, () => ctx.nextId++, (id, innerC, innerS) => liftedHider(ctx, id, innerC, innerS));
   ctx.wrappers = opened.stack;
   ctx.afeOff = opened.reopen;
   if (ctx.wrappers.length > ctx.maxDepth) throw new HtmlDepthError(ctx.wrappers.length, ctx.maxDepth);
@@ -897,11 +908,12 @@ function handleRawHtml(ctx: Ctx, value: string, line: number | undefined, listIt
   // so their content does not count as skipped text. Hidden elements are left out, as in the extraction.
   // Raw, not normalized (0.2.50, F40 of the outside review of 2026-12-05): the excerpt masks the text before its white
   // space collapses, and a password after a tab in a raw block showed whole when the text came here normalized.
-  const rawText = visibleText(fragment, dropStrayParts);
+  const heldPrefixEnd = relevant ? framed.length : 0;
+  const rawText = visibleText(fragment, dropStrayParts, heldPrefixEnd);
   const textOnly = strictNormalize(rawText);
   let parsed: Extraction | null = null;
   try {
-    parsed = extractHtml(`<body>${fragment}</body>`, { selector: 'body', baseUrl: ctx.base, maxDepth: ctx.maxDepth + 1, fragment: true, dropStrayParts });
+    parsed = extractHtml(`<body>${fragment}</body>`, { selector: 'body', baseUrl: ctx.base, maxDepth: ctx.maxDepth + 1, fragment: true, dropStrayParts, heldPrefixEnd: relevant ? 6 + framed.length : 0 });
   } catch (err) {
     // A block nested past the caller's limit stops the comparison like the same nesting in the HTML page does
     // (run.ts turns this into the RunError, exit 2). Any other parse failure still falls back to the warning.
@@ -913,39 +925,118 @@ function handleRawHtml(ctx: Ctx, value: string, line: number | undefined, listIt
     if (err instanceof LinkTargetError) throw err;
     parsed = null;
   }
-  const blocks = parsed?.blocks ?? [];
-  if (blocks.length > 0) {
-    let lead = listItem !== undefined && rawLeadsItem(value);
-    for (const b of blocks) {
-      // The wrapper <body> sits on the fragment's first line, so the extractor's line is 1-based within
-      // the fragment and maps onto the html node's start line.
-      const inner = b.location.line;
-      const absolute = line !== undefined && inner !== undefined ? line + inner - 1 : line;
-      let block: Block = { ...b, location: { line: absolute, blockIndex: ctx.blocks.length } };
-      // A list inside a raw block sits below the Markdown list the block is in (MP-05).
-      if (block.list && ctx.listDepth > 0) block = { ...block, list: { ...block.list, depth: block.list.depth + ctx.listDepth } };
-      // The first block of a raw block that leads a Markdown list item is the item's own text, or the item's leading
-      // heading, code or table, and carries the item's list context (MP-05, MP-06). A nested list there has its own.
-      if (lead) {
-        lead = false;
-        if (!block.list && listItem) block = { ...block, ...(block.type === 'paragraph' ? { type: 'listItem' as const } : {}), list: { ...listItem } };
+  const emitRawResult = (parsedRes: Extraction | null, rawUsed: string, textUsed: string, targetBlocks: Block[], targetIssues: ExtractionIssue[]): number => {
+    const resBlocks = parsedRes?.blocks ?? [];
+    if (resBlocks.length > 0) {
+      let lead = listItem !== undefined && rawLeadsItem(value);
+      for (const b of resBlocks) {
+        // The wrapper <body> sits on the fragment's first line, so the extractor's line is 1-based within
+        // the fragment and maps onto the html node's start line.
+        const inner = b.location.line;
+        const absolute = line !== undefined && inner !== undefined ? line + inner - 1 : line;
+        let block: Block = { ...b, location: { line: absolute, blockIndex: targetBlocks.length } };
+        // A list inside a raw block sits below the Markdown list the block is in (MP-05).
+        if (block.list && ctx.listDepth > 0) block = { ...block, list: { ...block.list, depth: block.list.depth + ctx.listDepth } };
+        // The first block of a raw block that leads a Markdown list item is the item's own text, or the item's leading
+        // heading, code or table, and carries the item's list context (MP-05, MP-06). A nested list there has its own.
+        if (lead) {
+          lead = false;
+          if (!block.list && listItem) block = { ...block, ...(block.type === 'paragraph' ? { type: 'listItem' as const } : {}), list: { ...listItem } };
+        }
+        targetBlocks.push(block);
       }
-      ctx.blocks.push(block);
+      // The nested extraction's own structural "not compared" issues (a spanned table, a reversed list) were
+      // read off parsed.blocks only up to here; parsed.issues was silently dropped, so a page whose span or
+      // reversed numbering lived inside a raw HTML block in the Markdown showed only the generic
+      // MARKDOWN_RAW_HTML_PARSED note about readers that do not render HTML, with no disclosure that the span
+      // or the numbering itself was not reliably compared (N-P-raw-html, found by an outside review
+      // 2026-09-28). The line offset matches the block loop just above.
+      for (const i of parsedRes?.issues ?? []) {
+        const absolute = line !== undefined && i.line !== undefined ? line + i.line - 1 : line;
+        targetIssues.push({ ...i, line: absolute });
+      }
+      targetIssues.push({ code: 'MARKDOWN_RAW_HTML_PARSED', severity: 'info', message: `A raw HTML block in the Markdown was parsed as HTML (${resBlocks.length} block(s)); Markdown readers that do not render HTML will not see it.`, line, excerpt: excerpt(rawUsed) });
+    } else if (textUsed !== '') {
+      targetIssues.push({ code: 'MARKDOWN_RAW_HTML_SKIPPED', severity: 'warning', message: 'A raw HTML block in the Markdown carries text that could not be parsed into blocks; it was not compared.', line, excerpt: excerpt(rawUsed) });
     }
-    // The nested extraction's own structural "not compared" issues (a spanned table, a reversed list) were
-    // read off parsed.blocks only up to here; parsed.issues was silently dropped, so a page whose span or
-    // reversed numbering lived inside a raw HTML block in the Markdown showed only the generic
-    // MARKDOWN_RAW_HTML_PARSED note about readers that do not render HTML, with no disclosure that the span
-    // or the numbering itself was not reliably compared (N-P-raw-html, found by an outside review
-    // 2026-09-28). The line offset matches the block loop just above.
-    for (const i of parsed?.issues ?? []) {
-      const absolute = line !== undefined && i.line !== undefined ? line + i.line - 1 : line;
-      ctx.issues.push({ ...i, line: absolute });
+    return resBlocks.length;
+  };
+  const emitted = emitRawResult(parsed, rawText, textOnly, ctx.blocks, ctx.issues);
+  if (emitted === 0 && parsed !== null && preHiders.length > 0) {
+    // Item 4(A): hold a raw HTML block inside liftable hiding elements when an open container or special HTML wrapper sits strictly inside each hider.
+    const postIds = new Set<number>();
+    const postSpecials = new Set<number>();
+    for (const w of ctx.wrappers) {
+      if (w.id !== undefined) postIds.add(w.id);
+      if (w.specialId !== undefined) postSpecials.add(w.specialId);
     }
-    ctx.issues.push({ code: 'MARKDOWN_RAW_HTML_PARSED', severity: 'info', message: `A raw HTML block in the Markdown was parsed as HTML (${blocks.length} block(s)); Markdown readers that do not render HTML will not see it.`, line, excerpt: excerpt(rawText) });
-  } else if (textOnly !== '') {
-    ctx.issues.push({ code: 'MARKDOWN_RAW_HTML_SKIPPED', severity: 'warning', message: 'A raw HTML block in the Markdown carries text that could not be parsed into blocks; it was not compared.', line, excerpt: excerpt(rawText) });
+    const remaining = new Map<number, { containers: ContainerScope[]; specials: number[] }>();
+    const hiderSet = new Set<Wrapper>();
+    let singleTop: string | null | undefined;
+    for (const h of preHiders) {
+      if (h.id === undefined || h.held === true || !postIds.has(h.id)) continue;
+      const hIdx = preWrappers.indexOf(h);
+      if (hIdx < 0) continue;
+      const cs = preContainers.filter((c) => c.depth > hIdx);
+      const sp: number[] = [];
+      for (let j = hIdx + 1; j < preWrappers.length; j++) {
+        const sid = preWrappers[j]!.specialId;
+        if (sid !== undefined && postSpecials.has(sid)) sp.push(sid);
+      }
+      if (cs.length === 0 && sp.length === 0) {
+        const hPost = ctx.wrappers.findIndex((w) => w.id === h.id);
+        let firstSpecial: Wrapper | undefined;
+        if (hPost >= 0) {
+          for (let j = hPost + 1; j < ctx.wrappers.length; j++) {
+            if (ctx.wrappers[j]!.specialId !== undefined) {
+              firstSpecial = ctx.wrappers[j]!;
+              break;
+            }
+          }
+        }
+        if (firstSpecial !== undefined) {
+          if (singleTop === undefined) singleTop = singleTopLevelElementName(value);
+          if (singleTop === firstSpecial.name.toLowerCase()) sp.push(firstSpecial.specialId!);
+        }
+      }
+      if (cs.length === 0 && sp.length === 0) continue;
+      hiderSet.add(h);
+      remaining.set(h.id, { containers: cs, specials: sp });
+    }
+    if (remaining.size > 0) {
+      const unhiddenFramed = buildContainerPrefix(preWrappers, preContainers, (w) => (
+        hiderSet.has(w) ? `<span${w.id !== undefined ? ` ${ID_MARK}="${w.id}"` : ''}>` : wrapperTag(w)
+      ));
+      const unhiddenFragment = unhiddenFramed + value;
+      const unhiddenRaw = visibleText(unhiddenFragment, dropStrayParts, unhiddenFramed.length);
+      const unhiddenText = strictNormalize(unhiddenRaw);
+      let unhiddenParsed: Extraction | null = null;
+      try {
+        unhiddenParsed = extractHtml(`<body>${unhiddenFragment}</body>`, { selector: 'body', baseUrl: ctx.base, maxDepth: ctx.maxDepth + 1, fragment: true, dropStrayParts, heldPrefixEnd: 6 + unhiddenFramed.length });
+      } catch (err) {
+        if (err instanceof HtmlDepthError) throw new HtmlDepthError(err.depth - 1, ctx.maxDepth, err.atLeast);
+        if (err instanceof LinkTargetError) throw err;
+        unhiddenParsed = null;
+      }
+      registerHeld(ctx, remaining, (blocks, issues) => {
+        emitRawResult(unhiddenParsed, unhiddenRaw, unhiddenText, blocks, issues);
+      });
+    }
   }
+}
+
+/** When `value` consists of a single top-level HTML element (ignoring comments and whitespace text), returns its lowercase name. */
+function singleTopLevelElementName(value: string): string | null {
+  let tag: string | null = null;
+  for (const node of parseHtmlDocument(value).children) {
+    if (node instanceof Text) {
+      if (node.data.trim() !== '') return null;
+    } else if (node instanceof Element) {
+      if (tag !== null) return null;
+      tag = node.name.toLowerCase();
+    }
+  }
+  return tag;
 }
 
 /**
@@ -962,7 +1053,7 @@ function rawLeadsItem(value: string): boolean {
     }
     if (!(node instanceof Element)) continue;
     const name = node.name.toLowerCase();
-    if (opensExcludedSubtree(name, node.attribs) || node.attribs['hidden'] !== undefined || node.attribs['aria-hidden'] === 'true') continue;
+    if (opensExcludedSubtree(name, node.attribs, FOREIGN_NS.get(node) ?? 0) || node.attribs['hidden'] !== undefined || node.attribs['aria-hidden'] === 'true') continue;
     if (name === 'p') return !node.children.some((c) => c instanceof Element && BLOCK_TAGS.has(c.name.toLowerCase()));
     if (/^h[1-6]$/.test(name) || name === 'pre' || name === 'table') return true;
     return !BLOCK_TAGS.has(name);
@@ -970,30 +1061,33 @@ function rawLeadsItem(value: string): boolean {
   return false;
 }
 
-/** `prefix` (one start tag per wrapper, handleRawHtml) with a CONTAINER_PLACEHOLDER start tag where each open Markdown
- * container began. */
-function containerPrefix(ctx: Ctx, prefix: string): string {
-  if (!ctx.containers.some((c) => !c.closed)) return prefix;
-  const tags = ctx.wrappers.map(wrapperTag);
+function buildContainerPrefix(wrappers: readonly Wrapper[], containers: readonly ContainerScope[], tagOf: (w: Wrapper) => string = wrapperTag): string {
   let out = '';
-  for (let i = 0; i <= tags.length; i++) {
-    for (const c of ctx.containers) if (!c.closed && c.depth === i) out += `<${CONTAINER_PLACEHOLDER}>`;
-    if (i < tags.length) out += tags[i];
+  for (let i = 0; i <= wrappers.length; i++) {
+    for (const c of containers) if (!c.closed && c.depth === i) out += `<${CONTAINER_PLACEHOLDER}>`;
+    if (i < wrappers.length) out += tagOf(wrappers[i]!);
   }
   return out;
 }
 
+/** `prefix` (one start tag per wrapper, handleRawHtml) with a CONTAINER_PLACEHOLDER start tag where each open Markdown
+ * container began. */
+function containerPrefix(ctx: Ctx, prefix: string): string {
+  if (!ctx.containers.some((c) => !c.closed)) return prefix;
+  return buildContainerPrefix(ctx.wrappers, ctx.containers);
+}
+
 /** The start tag a wrapper is written with in front of a raw block (handleRawHtml). */
 function wrapperTag(w: Wrapper): string {
-  return `<${w.name}${w.covers ? ' hidden' : w.held === true ? ` hidden ${HELD_MARK}` : ''}${w.point === true ? ' encoding="text/html"' : ''}${w.id !== undefined ? ` ${ID_MARK}="${w.id}"` : ''}${w.href !== undefined ? ` href="${w.href.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}"` : ''}>`;
+  return `<${w.name}${w.covers ? ' hidden' : w.held === true ? ` hidden ${HELD_MARK}` : ''}${w.point === true ? ' encoding="text/html"' : ''}${w.id !== undefined ? ` ${ID_MARK}="${w.id}"` : ''}${w.specialId !== undefined ? ` ${SPECIAL_MARK}="${w.specialId}"` : ''}${w.href !== undefined ? ` href="${w.href.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}"` : ''}>`;
 }
 
 /**
  * Reads a Markdown block unless a raw HTML wrapper from an earlier block that hides what it holds is around it
- * (placement). A block that only elements such as a span or a q hide, inside a Markdown container that began after them,
- * is read and kept instead of dropped (0.2.55, Held): the end tag of a formatting element across the container lifts
- * those elements off the stack, and the container, its blocks included, is shown. Every other hidden block is left
- * unread, so its issues are never reported.
+ * (placement). A block that only elements such as a span or a q hide, inside a Markdown container or special wrapper
+ * that began after them, is read and kept instead of dropped (0.2.55, Held): the end tag of a formatting element lifts
+ * those elements off the stack, and what they hid is shown. Every other hidden block is left unread, so its issues
+ * are never reported.
  */
 function readUnlessHidden(ctx: Ctx, read: () => void): void {
   const hiders = placement(ctx).filter((w) => w.covers || w.held === true);
@@ -1001,14 +1095,22 @@ function readUnlessHidden(ctx: Ctx, read: () => void): void {
     read();
     return;
   }
-  const chain = ctx.containers.filter((c) => !c.closed);
-  if (chain.length === 0) return;
-  const remaining = new Set<number>();
+  const openContainers = ctx.containers.filter((c) => !c.closed);
+  const remaining = new Map<number, { containers: ContainerScope[]; specials: number[] }>();
   for (const w of hiders) {
     if (w.id === undefined || w.held === true) return;
-    remaining.add(w.id);
+    const hIdx = ctx.wrappers.indexOf(w);
+    if (hIdx < 0) return;
+    const cs = openContainers.filter((c) => c.depth > hIdx);
+    const sp: number[] = [];
+    for (let j = hIdx + 1; j < ctx.wrappers.length; j++) {
+      const sid = ctx.wrappers[j]!.specialId;
+      if (sid !== undefined) sp.push(sid);
+    }
+    if (cs.length === 0 && sp.length === 0) return;
+    remaining.set(w.id, { containers: cs, specials: sp });
   }
-  const held: Held = { seq: ctx.heldSeq++, remaining, chain, at: ctx.blocks.length, issuesAt: ctx.issues.length, blocks: [], issues: [], notes: [] };
+  const held: Held = { seq: ctx.heldSeq++, remaining, at: ctx.blocks.length, issuesAt: ctx.issues.length, blocks: [], issues: [], notes: [] };
   const shown = { blocks: ctx.blocks, issues: ctx.issues, notes: ctx.notes };
   ctx.blocks = held.blocks;
   ctx.issues = held.issues;
@@ -1021,22 +1123,24 @@ function readUnlessHidden(ctx: Ctx, read: () => void): void {
     ctx.notes = shown.notes;
   }
   if (held.blocks.length === 0 && held.issues.length === 0 && held.notes.length === 0) return;
-  for (const id of remaining) {
+  for (const id of remaining.keys()) {
     const list = ctx.heldBy.get(id);
     if (list === undefined) ctx.heldBy.set(id, [held]);
     else list.push(held);
   }
 }
 
-/** The element `id` was lifted off the stack from around the containers that began inside it, at position `index` of
- * the stack (the outermost 0): the blocks held for it come out of it when a container in their chain is still open and
- * began inside it, and are shown once no other element hides them. */
-function liftedHider(ctx: Ctx, id: number, index: number): void {
+/** The element `id` was lifted off the stack from around `innerContainers` and `innerSpecialIds`: the blocks held for it
+ * come out of it when an unclosed container or a special HTML wrapper inside it matched the lift, and are shown once
+ * no other element hides them. */
+function liftedHider(ctx: Ctx, id: number, innerContainers: Set<ContainerScope>, innerSpecialIds: Set<number>): void {
   const list = ctx.heldBy.get(id);
   if (list === undefined) return;
   ctx.heldBy.delete(id);
   for (const held of list) {
-    if (!held.chain.some((c) => !c.closed && c.depth > index)) continue;
+    const target = held.remaining.get(id);
+    if (target === undefined) continue;
+    if (!target.containers.some((c) => !c.closed && innerContainers.has(c)) && !target.specials.some((s) => innerSpecialIds.has(s))) continue;
     held.remaining.delete(id);
     if (held.remaining.size === 0) ctx.released.push(held);
   }
@@ -1081,13 +1185,16 @@ const TABLE_INNER_TAGS = new Set(['caption', 'colgroup', 'col', 'thead', 'tbody'
  * table. A cell, a caption and the rest of TABLE_INNER_TAGS stay in the table and keep what it hides hidden.
  */
 function placement(ctx: Ctx): Wrapper[] {
+  return placementFrom(ctx.wrappers, ctx.containers);
+}
+
+function placementFrom(wrappers: readonly Wrapper[], open: readonly ContainerScope[]): Wrapper[] {
   const stack: Wrapper[] = [];
   let c = 0;
-  const open = ctx.containers;
   // A container that began with i wrappers open sits between wrapper i - 1 and wrapper i; an ended one is gone.
-  for (let i = 0; i < ctx.wrappers.length; i++) {
+  for (let i = 0; i < wrappers.length; i++) {
     for (; c < open.length && open[c]!.depth <= i; c++) if (!open[c]!.closed) stack.push({ name: open[c]!.end, covers: false });
-    stack.push(ctx.wrappers[i]!);
+    stack.push(wrappers[i]!);
   }
   for (; c < open.length; c++) if (!open[c]!.closed) stack.push({ name: open[c]!.end, covers: false });
   // lastTable[k]: the index of the last table at or below k with no template between, or -1. A template above the last
@@ -1103,36 +1210,42 @@ function placement(ctx: Ctx): Wrapper[] {
   const tableMode = (k: number): boolean => k >= 0 && lastTable[k]! >= 0 && stack[k]!.ns === undefined && TABLE_MODE_TAGS.has(stack[k]!.name.toLowerCase());
   const out: Wrapper[] = [];
   let i = stack.length - 1;
-  if (tableMode(i)) i = lastTable[i]! - 1;
+  if (tableMode(i)) {
+    const tbl = stack[lastTable[i]!]!;
+    if (tbl.held === true) out.push(tbl);
+    i = lastTable[i]! - 1;
+  }
   while (i >= 0) {
     out.push(stack[i]!);
-    i = tableMode(i - 1) && !TABLE_INNER_TAGS.has(stack[i]!.name.toLowerCase()) ? lastTable[i - 1]! - 1 : i - 1;
+    if (tableMode(i - 1) && !TABLE_INNER_TAGS.has(stack[i]!.name.toLowerCase())) {
+      const tbl = stack[lastTable[i - 1]!]!;
+      if (tbl.held === true) out.push(tbl);
+      i = lastTable[i - 1]! - 1;
+    } else {
+      i--;
+    }
   }
   return out;
 }
 
-/**
- * The elements still open at the end of a raw HTML fragment, all of them from the outermost. An element hides content
- * when it is hidden or aria-hidden or the HTML side leaves its subtree out (a nav, a form, a role such as navigation);
- * a visible anchor with an href links what it holds. The visible elements are kept as well, because an element opened
- * in an earlier block can be hidden or linked only by a later one, and because their closing tags close what is open
- * inside them: </ul> ends an open <li hidden> (MP-07). The parser is not ended, because ending it closes every open
- * element and the open ones are the answer. The stack is written in front of every following raw block, so the caller
- * stops the comparison when it is deeper than the nesting limit, as the same nesting is on the HTML side.
- *
- * The end tags in the value are read the way a browser reads them against the wrappers and the Markdown containers
- * around the block (0.2.51, F11 and the release fuzz): a closing tag that pops a wrapper ends every container that began
- * above it, and a </blockquote>, </ul>, </ol> or </li> goes through readEndTag, so it ends the container it reaches
- * together with every wrapper opened inside it, and it is ignored where an element bounds its scope. htmlparser2 alone
- * ignores such a tag when no wrapper has its name, and pops a wrapper of that name that sits below the container. Any
- * other end tag is ignored where an element that bounds its scope is open inside the wrapper of its name, as on the HTML
- * side (0.2.52, O1 of Tek-958, scopeIgnoresEndTag).
- */
-function openWrappers(prefix: string, value: string, containers: ContainerScope[], depthCap: number, newId: () => number, onLift: (id: number, index: number) => void): { stack: Wrapper[]; reopen: Wrapper[] } {
+/** Shared EndTagParser setup for tracking open raw/inline HTML wrappers across Markdown containers. */
+function createWrapperParser(
+  containers: ContainerScope[],
+  depthCap: number,
+  newId: () => number,
+  onLift: (id: number, innerContainers: Set<ContainerScope>, innerSpecialIds: Set<number>) => void,
+  hooks?: {
+    isSynth?: () => boolean;
+    afterOpen?: (name: string, attribs: Record<string, string>, implied: boolean, ns: number, w: Wrapper, tracking: boolean) => void;
+    afterClose?: (popped: Wrapper | undefined) => void;
+    afterRestack?: () => void;
+  },
+): { parser: EndTagParser; stack: Wrapper[]; setTracking: (on: boolean) => void } {
   const stack: Wrapper[] = [];
   // The prefix replays the wrappers already open; it is written first and on its own, so that only the end tags of the
   // value touch the containers. The tokenizer treats the two writes as one text.
   let tracking = false;
+  const openContainers = (): ContainerScope[] => containers.filter((c) => !c.closed);
   // The parser reopens formatting elements and runs the adoption agency on this stack (0.2.54): a reopened element is a
   // wrapper like any other, and the adoption agency takes wrappers out of the middle of the stack.
   const tree: TreeOps = {
@@ -1144,11 +1257,13 @@ function openWrappers(prefix: string, value: string, containers: ContainerScope[
       const w = node as Wrapper;
       if (parent !== undefined && (parent as Wrapper).held === true) w.held = true;
       else delete w.held;
+      hooks?.afterRestack?.();
     },
     moveChildren() {},
     restack(nodes) {
       stack.length = 0;
       for (const n of nodes) stack.push(n as Wrapper);
+      hooks?.afterRestack?.();
     },
     // A form that leaves the stack from under open elements still holds them, so a form the HTML side leaves out keeps
     // hiding them (0.2.54).
@@ -1156,32 +1271,49 @@ function openWrappers(prefix: string, value: string, containers: ContainerScope[
       const held = node as Wrapper;
       if (!held.covers && held.held !== true) return;
       for (const w of inner) (w as Wrapper).held = true;
+      hooks?.afterRestack?.();
     },
-    // A formatting element the adoption agency takes out from around a Markdown container: the containers that began
-    // after it now begin one wrapper lower.
-    lifted(index) {
-      // A hiding element taken off the stack from around the containers that began inside it: they are no longer in it
-      // (0.2.55). The depths are read before this lift moves them.
-      const gone = stack[index];
-      if (gone?.id !== undefined) onLift(gone.id, index);
-      for (const c of containers) if (!c.closed && c.depth > index) c.depth--;
+    setContainerDepths(depths) {
+      const open = openContainers();
+      for (let i = 0; i < open.length && i < depths.length; i++) open[i]!.depth = depths[i]!;
+    },
+    liftedNode(node, innerWrappers, innerContainerIndices) {
+      const w = node as Wrapper;
+      if (w.id === undefined) return;
+      const open = openContainers();
+      const innerC = new Set<ContainerScope>();
+      for (const ci of innerContainerIndices) {
+        const c = open[ci];
+        if (c !== undefined) innerC.add(c);
+      }
+      const innerS = new Set<number>();
+      for (const iw of innerWrappers) {
+        const sid = (iw as Wrapper).specialId;
+        if (sid !== undefined) innerS.add(sid);
+      }
+      onLift(w.id, innerC, innerS);
     },
   };
   const parser: EndTagParser = new EndTagParser({
-    onopentag(name, attribs) {
-      // The id and held marks are the tool's own and are read only from the prefix it wrote: ones that the document writes
-      // on an element of its own are dropped, so they cannot release the blocks a real hiding element holds (0.2.55; the
+    onopentag(name, attribs, implied) {
+      // The id, special and held marks are the tool's own and are read only from the prefix it wrote: ones that the document
+      // writes on an element of its own are dropped, so they cannot release the blocks a real hiding element holds (0.2.55; the
       // held mark since check round 13 of 0.2.55).
-      const w = wrapperFor(name, tracking ? withoutMarks(attribs) : attribs);
       const ns = parser.foreignAt(0);
+      const w = wrapperFor(name, tracking ? withoutMarks(attribs) : attribs, ns);
+      const synth = hooks?.isSynth?.() === true;
       if (ns !== 0) w.ns = ns;
-      // An element of the value that hides and that an end tag can lift out from around a container gets an id, which the
-      // prefix carries to the next raw block (0.2.55).
-      else if (tracking && w.covers && liftsAcross(name)) w.id = newId();
+      // An element of the value that hides and that an end tag can lift out from around a container or special element
+      // gets an id, which the prefix carries to the next raw block (0.2.55). A special HTML element inside such a hider
+      // gets a specialId so lifting across it releases held raw blocks too.
+      else if (tracking && !synth && w.covers && liftsAcross(name)) w.id = newId();
+      else if (tracking && ns === 0 && isSpecialTag(name) && stack.some((x) => x.id !== undefined)) w.specialId = newId();
       stack.push(w);
+      hooks?.afterOpen?.(name, attribs, implied, ns, w, tracking);
     },
     onclosetag() {
-      stack.pop();
+      const popped = stack.pop();
+      hooks?.afterClose?.(popped);
       if (tracking) closeAbove(containers, stack.length);
     },
   }, { decodeEntities: true }, tree);
@@ -1193,19 +1325,10 @@ function openWrappers(prefix: string, value: string, containers: ContainerScope[
     for (const c of containers) if (!c.closed && c.depth > depth) depth = c.depth;
     return depth;
   };
-  // A Markdown container that began inside the formatting element would move with it in a browser; the containers are
-  // not on the parser's stack, so the element is closed as htmlparser2 closes it (a named limit of the README).
+  parser.openContainerDepths = () => openContainers().map((c) => c.depth);
+  // A Markdown container that began inside the formatting element is not on the parser's stack; returning false hands
+  // the adoption rounds to adoptWithContainers, which runs up to 8 rounds across wrappers and open containers alike.
   parser.adoptable = (index) => !containers.some((c) => !c.closed && c.depth > index);
-  parser.containersBeyond = (index) => {
-    let n = 0;
-    for (const c of containers) if (!c.closed && c.depth > index) n++;
-    return n;
-  };
-  parser.liftDepth = (index) => {
-    let depth = Number.POSITIVE_INFINITY;
-    for (const c of containers) if (!c.closed && c.depth > index && c.depth < depth) depth = c.depth;
-    return depth === Number.POSITIVE_INFINITY ? index + 1 : depth;
-  };
   // The prefix replays every wrapper still open, so the parser sees whether a table holds a row or cell start tag.
   parser.dropStrayParts = true;
   parser.endTag = (name) => {
@@ -1228,8 +1351,62 @@ function openWrappers(prefix: string, value: string, containers: ContainerScope[
     }
     return true;
   };
+  return { parser, stack, setTracking: (on: boolean) => { tracking = on; } };
+}
+
+/** Accounts for wrapper prefix characters (excluding internal bookkeeping marks) against MAX_RAW_WRAPPER_WORK. */
+function chargeWrapperWork(ctx: Ctx, wrappers: readonly Wrapper[], prefix: string): void {
+  // The id and special marks of 0.2.55+ are bookkeeping of the tool's own, so they do not count toward the limit,
+  // which stays where 0.2.54 drew it.
+  let marks = 0;
+  for (const w of wrappers) {
+    if (w.id !== undefined) marks += ID_MARK.length + String(w.id).length + 4;
+    if (w.specialId !== undefined) marks += SPECIAL_MARK.length + String(w.specialId).length + 4;
+  }
+  ctx.wrapperWork += prefix.length - marks;
+  if (ctx.wrapperWork > MAX_RAW_WRAPPER_WORK) {
+    throw new MarkdownExtractError(`Raw HTML wrapper limit exceeded: the elements that raw HTML blocks leave open are written in front of every later block, and this document needs more than ${MAX_RAW_WRAPPER_WORK} characters of that. The comparison was not run; close the elements within the block that opens them.`);
+  }
+}
+
+/** Creates and registers a Held entry for all remaining liftable hider ids if `fill` produces blocks or issues. */
+function registerHeld(
+  ctx: Ctx,
+  remaining: Map<number, { containers: ContainerScope[]; specials: number[] }>,
+  fill: (blocks: Block[], issues: ExtractionIssue[]) => void,
+): void {
+  const held: Held = { seq: ctx.heldSeq++, remaining, at: ctx.blocks.length, issuesAt: ctx.issues.length, blocks: [], issues: [], notes: [] };
+  fill(held.blocks, held.issues);
+  if (held.blocks.length > 0 || held.issues.length > 0) {
+    for (const id of remaining.keys()) {
+      const list = ctx.heldBy.get(id);
+      if (list === undefined) ctx.heldBy.set(id, [held]);
+      else list.push(held);
+    }
+  }
+}
+
+/**
+ * The elements still open at the end of a raw HTML fragment, all of them from the outermost. An element hides content
+ * when it is hidden or aria-hidden or the HTML side leaves its subtree out (a nav, a form, a role such as navigation);
+ * a visible anchor with an href links what it holds. The visible elements are kept as well, because an element opened
+ * in an earlier block can be hidden or linked only by a later one, and because their closing tags close what is open
+ * inside them: </ul> ends an open <li hidden> (MP-07). The parser is not ended, because ending it closes every open
+ * element and the open ones are the answer. The stack is written in front of every following raw block, so the caller
+ * stops the comparison when it is deeper than the nesting limit, as the same nesting is on the HTML side.
+ *
+ * The end tags in the value are read the way a browser reads them against the wrappers and the Markdown containers
+ * around the block (0.2.51, F11 and the release fuzz): a closing tag that pops a wrapper ends every container that began
+ * above it, and a </blockquote>, </ul>, </ol> or </li> goes through readEndTag, so it ends the container it reaches
+ * together with every wrapper opened inside it, and it is ignored where an element bounds its scope. htmlparser2 alone
+ * ignores such a tag when no wrapper has its name, and pops a wrapper of that name that sits below the container. Any
+ * other end tag is ignored where an element that bounds its scope is open inside the wrapper of its name, as on the HTML
+ * side (0.2.52, O1 of Tek-958, scopeIgnoresEndTag).
+ */
+function openWrappers(prefix: string, value: string, containers: ContainerScope[], depthCap: number, newId: () => number, onLift: (id: number, innerContainers: Set<ContainerScope>, innerSpecialIds: Set<number>) => void): { stack: Wrapper[]; reopen: Wrapper[] } {
+  const { parser, stack, setTracking } = createWrapperParser(containers, depthCap, newId, onLift);
   parser.write(prefix);
-  tracking = true;
+  setTracking(true);
   parser.write(value);
   return { stack, reopen: parser.reopenable().map((r) => wrapperFor(r.name, unheld(r.attribs))) };
 }
@@ -1238,36 +1415,41 @@ function openWrappers(prefix: string, value: string, containers: ContainerScope[
 const HELD_MARK = 'data-markdown-parity-check-held';
 // The attribute that carries the id of a hiding wrapper in the prefix (0.2.55, Wrapper.id).
 const ID_MARK = 'data-markdown-parity-check-id';
+// The attribute that carries the id of a special HTML wrapper opened inside a liftable hider (Wrapper.specialId).
+const SPECIAL_MARK = 'data-markdown-parity-check-special';
 
-/** The attributes of a clone of an element: a held element's mark and the hidden attribute written with it go. */
 /** The attributes without the tool's own marks, which only the prefix it writes may carry. */
 function withoutMarks(attribs: Record<string, string>): Record<string, string> {
-  if (attribs[HELD_MARK] === undefined && attribs[ID_MARK] === undefined) return attribs;
+  if (attribs[HELD_MARK] === undefined && attribs[ID_MARK] === undefined && attribs[SPECIAL_MARK] === undefined) return attribs;
   const out = { ...attribs };
   delete out[HELD_MARK];
   delete out[ID_MARK];
+  delete out[SPECIAL_MARK];
   return out;
 }
 
+/** The attributes of a clone of an element: a held element's mark and the hidden attribute written with it go. */
 function unheld(attribs: Record<string, string>): Record<string, string> {
-  if (attribs[HELD_MARK] === undefined && attribs[ID_MARK] === undefined) return attribs;
+  if (attribs[HELD_MARK] === undefined && attribs[ID_MARK] === undefined && attribs[SPECIAL_MARK] === undefined) return attribs;
   const out = { ...attribs };
   if (attribs[HELD_MARK] !== undefined) {
     delete out[HELD_MARK];
     delete out['hidden'];
   }
   delete out[ID_MARK];
+  delete out[SPECIAL_MARK];
   return out;
 }
 
 /** The wrapper for an element a raw block opens: whether it hides what it holds, and the href of a visible anchor. */
-function wrapperFor(name: string, attribs: Record<string, string>): Wrapper {
+function wrapperFor(name: string, attribs: Record<string, string>, ns = 0): Wrapper {
   const held = attribs[HELD_MARK] !== undefined;
   const own = held ? unheld(attribs) : attribs;
-  const covers = own['hidden'] !== undefined || own['aria-hidden'] === 'true' || opensExcludedSubtree(name, own);
+  const covers = own['hidden'] !== undefined || own['aria-hidden'] === 'true' || opensExcludedSubtree(name, own, ns);
   const wrapper: Wrapper = { name, covers };
   if (held) wrapper.held = true;
   if (attribs[ID_MARK] !== undefined) wrapper.id = Number(attribs[ID_MARK]);
+  if (attribs[SPECIAL_MARK] !== undefined) wrapper.specialId = Number(attribs[SPECIAL_MARK]);
   if (name === 'annotation-xml' && ANNOTATION_HTML_ENCODINGS.has((own['encoding'] ?? '').toLowerCase())) wrapper.point = true;
   if (name === 'a' && attribs['href'] !== undefined && !covers) {
     // The href is written into the prefix of every raw HTML block that follows while the anchor is open, so a long
@@ -1282,10 +1464,531 @@ const CONTAINER_END_TAGS = new Set(['blockquote', 'ul', 'ol', 'li']);
 // The parts of a table's structure (visibleText).
 const TABLE_PART_TAGS = new Set(['caption', 'colgroup', 'col', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th']);
 
+/** Whether `children` contains any inline `html` node at any phrasing nesting depth. */
+function hasInlineHtml(children: readonly PhrasingContent[]): boolean {
+  for (const child of children) {
+    if (child.type === 'html') return true;
+    if ('children' in child && hasInlineHtml((child as Parent).children as PhrasingContent[])) return true;
+  }
+  return false;
+}
+
+/** Whether the innermost active element is an HTML raw-text container (script, style, textarea, title, xmp, iframe, noembed, noframes). */
+function rawTextOpen(ctx: Ctx): boolean {
+  const inner = innermostWrapper(ctx);
+  return inner !== null && inner.ns === undefined && RAW_TEXT_TAGS.has(inner.name.toLowerCase());
+}
+
+/** Minimal attribute bag for seeding active formatting elements across blocks into EndTagParser. */
+function wrapperAttribs(w: Wrapper): Record<string, string> {
+  const attribs: Record<string, string> = {};
+  if (w.covers) attribs['hidden'] = '';
+  if (w.href !== undefined) attribs['href'] = w.href;
+  return attribs;
+}
+
+// Margin above ctx.maxDepth before handleInlineHtmlBlock falls back to inlineChildren for closable non-special inline
+// wrappers (such as thousands of nested unclosed <span hidden> tags), preserving linear time on existing deep-span tests
+// while non-closable deep nesting still throws HtmlDepthError. Kept as an explicit decision point (Finding D).
+const INLINE_SPAN_FALLBACK_MARGIN = 16;
+
+type HtmlLinkAcc = { kind: 'html'; w: Wrapper; rawHref: string; text: string; openedVisible: boolean };
+type MdLinkAcc = { kind: 'md'; rawHref: string; resolved: string | null; text: string; masked?: boolean; openedVisible: boolean };
+type LiftEvent = { id: number; innerC: Set<ContainerScope>; innerS: Set<number> };
+type InlineHtmlNode = Extract<RootContent, { type: 'heading' | 'paragraph' }>;
+
+interface InlinePassResult {
+  stack: Wrapper[];
+  reopen: Wrapper[];
+  runText: string;
+  links: Link[];
+  issues: ExtractionIssue[];
+  pendingLifts: LiftEvent[];
+  aborted: boolean;
+  depthErr: HtmlDepthError | null;
+}
+
+interface InlineWalkState {
+  parser: EndTagParser;
+  blockLine: number | undefined;
+  linkAccs: Array<HtmlLinkAcc | MdLinkAcc>;
+  mdLinkStack: MdLinkAcc[];
+  issues: ExtractionIssue[];
+  isStopped: () => boolean;
+  isHiddenNow: () => boolean;
+  openRawTextName: () => string | null;
+  appendVisible: (s: string) => void;
+  writeSynth: (tag: string) => void;
+}
+
+/** Walks phrasing children of a paragraph/heading into the shared EndTagParser pass. */
+function walkInlineHtmlChildren(ctx: Ctx, st: InlineWalkState, children: readonly PhrasingContent[], curLine?: number): void {
+  const warnRawCloser = (textVal: string, childLine?: number): void => {
+    const rawName = st.openRawTextName();
+    if (rawName === null) return;
+    RAW_TEXT_END_RE.lastIndex = 0;
+    for (let m = RAW_TEXT_END_RE.exec(textVal); m; m = RAW_TEXT_END_RE.exec(textVal)) {
+      if (m[1]!.toLowerCase() === rawName) {
+        st.issues.push({
+          code: 'MARKDOWN_INLINE_HTML_UNSUPPORTED',
+          severity: 'warning',
+          message: `A </${rawName}> in a code span or in escaped text does not end the left-out inline <${rawName}>, because HTML reads it as text; the text after it was left out until a </${rawName}> that HTML reads ends the element, as in a browser.`,
+          line: childLine ?? st.blockLine,
+          excerpt: excerpt(textVal),
+        });
+        break;
+      }
+    }
+  };
+  for (const child of children) {
+    if (st.isStopped()) return;
+    const cLine = child.position?.start.line ?? curLine;
+    switch (child.type) {
+      case 'html':
+        st.parser.write(child.value);
+        break;
+      case 'text':
+        warnRawCloser(child.value, cLine);
+        st.parser.handleText(child.value);
+        if (!st.isHiddenNow()) st.appendVisible(child.value);
+        break;
+      case 'inlineCode':
+        warnRawCloser(child.value, cLine);
+        st.writeSynth('<code>');
+        st.parser.handleText(child.value);
+        if (!st.isHiddenNow()) st.appendVisible(child.value);
+        st.writeSynth('</code>');
+        break;
+      case 'break':
+        st.writeSynth('<br>');
+        if (!st.isHiddenNow()) st.appendVisible(' ');
+        break;
+      case 'image':
+      case 'imageReference':
+        st.writeSynth('<img>');
+        if (!st.isHiddenNow() && child.alt && child.alt.trim()) st.appendVisible(` ${child.alt} `);
+        break;
+      case 'emphasis':
+        st.writeSynth('<em>');
+        walkInlineHtmlChildren(ctx, st, child.children, cLine);
+        st.writeSynth('</em>');
+        break;
+      case 'strong':
+        st.writeSynth('<strong>');
+        walkInlineHtmlChildren(ctx, st, child.children, cLine);
+        st.writeSynth('</strong>');
+        break;
+      case 'delete':
+        st.writeSynth('<del>');
+        walkInlineHtmlChildren(ctx, st, child.children, cLine);
+        st.writeSynth('</del>');
+        break;
+      case 'link': {
+        const resolved = resolveHref(child.url, ctx.base);
+        const masked = isMaskedAutolink(ctx, child);
+        const acc: MdLinkAcc = { kind: 'md', rawHref: child.url, resolved, text: '', ...(masked ? { masked: true } : {}), openedVisible: !st.isHiddenNow() };
+        st.linkAccs.push(acc);
+        st.mdLinkStack.push(acc);
+        st.writeSynth('<a>');
+        walkInlineHtmlChildren(ctx, st, child.children, cLine);
+        st.writeSynth('</a>');
+        st.mdLinkStack.pop();
+        break;
+      }
+      case 'linkReference': {
+        const def = ctx.definitions.get(child.identifier);
+        if (def) {
+          ctx.resolvedTargets ??= new Map();
+          let resolved = ctx.resolvedTargets.get(def.url);
+          if (resolved === undefined) {
+            resolved = resolveHref(def.url, ctx.base);
+            ctx.resolvedTargets.set(def.url, resolved);
+          }
+          const acc: MdLinkAcc = { kind: 'md', rawHref: def.url, resolved, text: '', openedVisible: !st.isHiddenNow() };
+          st.linkAccs.push(acc);
+          st.mdLinkStack.push(acc);
+          st.writeSynth('<a>');
+          walkInlineHtmlChildren(ctx, st, child.children, cLine);
+          st.writeSynth('</a>');
+          st.mdLinkStack.pop();
+        } else {
+          st.parser.handleText('[');
+          if (!st.isHiddenNow()) st.appendVisible('[');
+          walkInlineHtmlChildren(ctx, st, child.children, cLine);
+          st.parser.handleText(']');
+          if (!st.isHiddenNow()) st.appendVisible(']');
+        }
+        break;
+      }
+      case 'footnoteReference':
+        break;
+      default:
+        if ('children' in child) walkInlineHtmlChildren(ctx, st, (child as Parent).children as PhrasingContent[], cLine);
+        else if ('value' in child && typeof (child as { value?: unknown }).value === 'string') {
+          const v = (child as { value: string }).value;
+          st.parser.handleText(v);
+          if (!st.isHiddenNow()) st.appendVisible(v);
+        }
+    }
+  }
+}
+
+/** Runs one EndTagParser pass over an inline-HTML paragraph or heading, optionally stripping lifted hider ids. */
+function runInlineHtmlPass(
+  ctx: Ctx,
+  node: InlineHtmlNode,
+  blockTag: string | null,
+  preWrappers: readonly Wrapper[],
+  preAfeOff: readonly Wrapper[],
+  prefix: string,
+  containersIn: ContainerScope[],
+  hiderOverrideIds: Set<number> | null,
+): InlinePassResult {
+  const blockLine = node.position?.start.line;
+  let synthTag = false;
+  let aborted = false;
+  let depthErr: HtmlDepthError | null = null;
+  let blockWrapper: Wrapper | null = null;
+  let runText = '';
+  const issues: ExtractionIssue[] = [];
+  const pendingLifts: LiftEvent[] = [];
+  const linkAccs: Array<HtmlLinkAcc | MdLinkAcc> = [];
+  const htmlLinkMap = new Map<Wrapper, HtmlLinkAcc>();
+  const mdLinkStack: MdLinkAcc[] = [];
+
+  let shadowSeq = 1;
+  const newIdIfReal = (): number => (hiderOverrideIds === null ? ctx.nextId++ : 1000000 + shadowSeq++);
+  let hiderCount = 0;
+  let hrefCount = 0;
+  let tableCount = 0;
+  const countWrapper = (w: Wrapper, delta: 1 | -1): void => {
+    if (w.covers || w.held === true) hiderCount += delta;
+    if (w.href !== undefined) hrefCount += delta;
+    if (w.name.toLowerCase() === 'table') tableCount += delta;
+  };
+  const recountStack = (): void => {
+    hiderCount = 0;
+    hrefCount = 0;
+    tableCount = 0;
+    for (const w of stack) countWrapper(w, 1);
+  };
+  const isHiddenNow = (): boolean => {
+    if (hiderCount === 0) return false;
+    if (tableCount === 0) return true;
+    return placementFrom(stack, containersIn).some((w) => w.covers || w.held === true);
+  };
+  const openRawTextName = (): string | null => {
+    const top = stack[stack.length - 1];
+    if (top === undefined || top.ns !== undefined) return null;
+    const n = top.name.toLowerCase();
+    return RAW_TEXT_TAGS.has(n) ? n : null;
+  };
+  const appendVisible = (s: string): void => {
+    if (s === '') return;
+    runText += s;
+    for (const m of mdLinkStack) m.text += s;
+    if (hrefCount === 0) return;
+    const placed = placementFrom(stack, containersIn);
+    for (let k = placed.length - 1; k >= 0; k--) {
+      const w = placed[k]!;
+      if (w.href === undefined) continue;
+      let acc = htmlLinkMap.get(w);
+      if (acc === undefined) {
+        acc = { kind: 'html', w, rawHref: w.href, text: '', openedVisible: false };
+        htmlLinkMap.set(w, acc);
+        linkAccs.push(acc);
+      }
+      acc.text += s;
+    }
+  };
+
+  const { parser, stack, setTracking } = createWrapperParser(
+    containersIn,
+    ctx.maxDepth + INLINE_SPAN_FALLBACK_MARGIN,
+    newIdIfReal,
+    (id, innerC, innerS) => { pendingLifts.push({ id, innerC, innerS }); },
+    {
+      isSynth: () => synthTag,
+      afterOpen(name, attribs, implied, ns, w, tracking) {
+        countWrapper(w, 1);
+        if (tracking && !aborted && depthErr === null && stack.length > ctx.maxDepth + INLINE_SPAN_FALLBACK_MARGIN) {
+          const bIdx = blockWrapper !== null ? stack.indexOf(blockWrapper) : -1;
+          let closable = blockTag !== null && bIdx >= 0 && bIdx <= ctx.maxDepth;
+          if (closable) {
+            for (let j = bIdx + 1; j < stack.length; j++) {
+              const sw = stack[j]!;
+              const sn = sw.name.toLowerCase();
+              if (sw.ns !== undefined || SCOPE_BOUNDARY_TAGS.has(sn) || (blockTag === 'p' && sn === 'button') || RAW_TEXT_TAGS.has(sn) || FORMATTING_TAGS.has(sn)) {
+                closable = false;
+                break;
+              }
+            }
+          }
+          if (closable) aborted = true;
+          else depthErr = new HtmlDepthError(stack.length, ctx.maxDepth, true);
+        }
+        if (tracking && !synthTag && !aborted && depthErr === null && ns === 0) {
+          if (name === 'a' && w.href !== undefined && htmlLinkMap.get(w) === undefined) {
+            const acc: HtmlLinkAcc = { kind: 'html', w, rawHref: w.href, text: '', openedVisible: !implied && !isHiddenNow() };
+            htmlLinkMap.set(w, acc);
+            linkAccs.push(acc);
+          } else if (name === 'img' && !isHiddenNow()) {
+            const alt = attribs['alt'];
+            if (alt && alt.trim()) appendVisible(` ${alt} `);
+          } else if (name === 'br' && !isHiddenNow()) {
+            appendVisible(' ');
+          }
+        }
+      },
+      afterClose(popped) {
+        if (popped !== undefined) countWrapper(popped, -1);
+      },
+      afterRestack() {
+        recountStack();
+      },
+    },
+  );
+
+  const effectivePrefix = hiderOverrideIds === null
+    ? prefix
+    : preWrappers.map((w) => (w.id !== undefined && hiderOverrideIds.has(w.id) ? `<span${` ${ID_MARK}="${w.id}"`}>` : wrapperTag(w))).join('');
+  if (effectivePrefix !== '') parser.write(effectivePrefix);
+  setTracking(true);
+  if (preAfeOff.length > 0) parser.seedAfe(preAfeOff.map((w) => ({ name: w.name, attribs: wrapperAttribs(w) })));
+
+  const openedBlock = blockTag !== null && openRawTextName() === null;
+  if (openedBlock) {
+    synthTag = true;
+    parser.write(`<${blockTag}>`);
+    synthTag = false;
+    if (stack.length > 0 && stack[stack.length - 1]!.name.toLowerCase() === blockTag) {
+      blockWrapper = stack[stack.length - 1]!;
+    }
+  }
+
+  // Pre-register visible outer anchors in outermost-first order before child links.
+  if (hrefCount > 0) {
+    const initialPlaced = placementFrom(stack, containersIn);
+    for (let k = initialPlaced.length - 1; k >= 0; k--) {
+      const w = initialPlaced[k]!;
+      if (w.href !== undefined && !htmlLinkMap.has(w)) {
+        const acc: HtmlLinkAcc = { kind: 'html', w, rawHref: w.href, text: '', openedVisible: false };
+        htmlLinkMap.set(w, acc);
+        linkAccs.push(acc);
+      }
+    }
+  }
+
+  const writeSynth = (tag: string): void => {
+    if (openRawTextName() !== null) return;
+    synthTag = true;
+    parser.write(tag);
+    synthTag = false;
+  };
+
+  walkInlineHtmlChildren(ctx, {
+    parser,
+    blockLine,
+    linkAccs,
+    mdLinkStack,
+    issues,
+    isStopped: () => aborted || depthErr !== null,
+    isHiddenNow,
+    openRawTextName,
+    appendVisible,
+    writeSynth,
+  }, node.children, blockLine);
+
+  if (!aborted && depthErr === null && openedBlock) writeSynth(`</${blockTag}>`);
+
+  const links: Link[] = [];
+  for (const acc of linkAccs) {
+    if (!acc.openedVisible && acc.text === '') continue;
+    if (acc.kind === 'html') {
+      links.push({ text: strictNormalize(acc.text), ...shownField(acc.text), rawHref: acc.rawHref, resolved: resolveHref(acc.rawHref, ctx.base) });
+    } else {
+      links.push({ text: strictNormalize(acc.text), ...shownField(acc.text), rawHref: acc.rawHref, resolved: acc.resolved, ...(acc.masked ? { masked: true } : {}) });
+    }
+  }
+  const reopenRaw = parser.reopenable();
+  return {
+    stack,
+    reopen: reopenRaw.length === 0 ? [] : reopenRaw.map((r) => wrapperFor(r.name, unheld(r.attribs))),
+    runText,
+    links,
+    issues,
+    pendingLifts,
+    aborted,
+    depthErr,
+  };
+}
+
+/** Emits a paragraph or heading block produced by runInlineHtmlPass into targetBlocks and targetIssues. */
+function emitInlineHtmlPass(
+  ctx: Ctx,
+  node: InlineHtmlNode,
+  listItem: ListInfo | undefined,
+  res: InlinePassResult,
+  targetBlocks: Block[],
+  targetIssues: ExtractionIssue[],
+): number {
+  const savedBlocks = ctx.blocks;
+  const savedIssues = ctx.issues;
+  ctx.blocks = targetBlocks;
+  ctx.issues = targetIssues;
+  try {
+    targetIssues.push(...res.issues);
+    const text = strictNormalize(res.runText);
+    if (text !== '') {
+      push(ctx, node.type === 'heading'
+        ? { type: 'heading', text, ...shownField(res.runText), depth: node.depth, links: res.links, ...(listItem ? { list: listItem } : {}) }
+        : { type: listItem ? 'listItem' : 'paragraph', text, ...shownField(res.runText), links: res.links, ...(listItem ? { list: listItem } : {}) }, node, true);
+      return 1;
+    }
+    return 0;
+  } finally {
+    ctx.blocks = savedBlocks;
+    ctx.issues = savedIssues;
+  }
+}
+
+/** Handles hold-and-lift shadow re-runs when liftable hiding wrappers surrounded an inline-HTML block. */
+function resolveInlineHtmlHold(
+  ctx: Ctx,
+  node: InlineHtmlNode,
+  blockTag: string | null,
+  listItem: ListInfo | undefined,
+  preWrappers: readonly Wrapper[],
+  preAfeOff: readonly Wrapper[],
+  preContainersSnap: ReadonlyArray<{ ref: ContainerScope; depth: number; closed: boolean }>,
+  preActiveContainers: readonly ContainerScope[],
+  preHiders: readonly Wrapper[],
+  prefix: string,
+  primary: InlinePassResult,
+): boolean {
+  const postIds = new Set<number>();
+  const postSpecials = new Set<number>();
+  for (const w of ctx.wrappers) {
+    if (w.id !== undefined) postIds.add(w.id);
+    if (w.specialId !== undefined) postSpecials.add(w.specialId);
+  }
+  const remaining = new Map<number, { containers: ContainerScope[]; specials: number[] }>();
+  const stripIds = new Set<number>();
+  let liftedDuringBlock = false;
+  for (const h of preHiders) {
+    if (h.id === undefined || h.held === true) continue;
+    const hIdx = preWrappers.indexOf(h);
+    if (hIdx < 0) continue;
+    const cs = preActiveContainers.filter((c) => c.depth > hIdx);
+    const spAll: number[] = [];
+    const spActive: number[] = [];
+    for (let j = hIdx + 1; j < preWrappers.length; j++) {
+      const sid = preWrappers[j]!.specialId;
+      if (sid !== undefined) {
+        spAll.push(sid);
+        if (postSpecials.has(sid)) spActive.push(sid);
+      }
+    }
+    if (postIds.has(h.id)) {
+      if (cs.length === 0 && spActive.length === 0) {
+        const hPost = ctx.wrappers.findIndex((w) => w.id === h.id);
+        if (hPost >= 0) {
+          for (let j = hPost + 1; j < ctx.wrappers.length; j++) {
+            const sid = ctx.wrappers[j]!.specialId;
+            if (sid !== undefined) {
+              spActive.push(sid);
+              break;
+            }
+          }
+        }
+      }
+      if (cs.length > 0 || spActive.length > 0) {
+        stripIds.add(h.id);
+        remaining.set(h.id, { containers: cs, specials: spActive });
+      }
+    } else if (primary.pendingLifts.some((l) => l.id === h.id && (l.innerS.size > 0 || cs.some((c) => !c.closed && l.innerC.has(c)) || spAll.some((s) => l.innerS.has(s))))) {
+      stripIds.add(h.id);
+      liftedDuringBlock = true;
+    }
+  }
+
+  const primaryText = strictNormalize(primary.runText);
+  if (stripIds.size === 0 || (!liftedDuringBlock && (primaryText !== '' || primary.issues.length > 0))) return false;
+  const clonedContainers = preContainersSnap.map((s) => ({ end: s.ref.end, depth: s.depth, closed: s.closed }));
+  const shadow = runInlineHtmlPass(ctx, node, blockTag, preWrappers, preAfeOff, prefix, clonedContainers, stripIds);
+  if (remaining.size === 0 && liftedDuringBlock) {
+    emitInlineHtmlPass(ctx, node, listItem, shadow, ctx.blocks, ctx.issues);
+    return true;
+  }
+  if (primaryText === '' && primary.issues.length === 0 && remaining.size > 0) {
+    registerHeld(ctx, remaining, (blocks, issues) => {
+      emitInlineHtmlPass(ctx, node, listItem, shadow, blocks, issues);
+    });
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Parses a Markdown paragraph or heading that contains inline HTML through EndTagParser sharing the document's open
+ * wrapper stack, active formatting elements and Markdown container chain (Item 5).
+ */
+function handleInlineHtmlBlock(ctx: Ctx, node: InlineHtmlNode, blockTag: string | null, listItem?: ListInfo): void {
+  const blockLine = node.position?.start.line;
+  const preWrappers = ctx.wrappers;
+  const preAfeOff = ctx.afeOff;
+  const hasWrappers = preWrappers.length > 0;
+  const hasContainers = ctx.containers.length > 0;
+  const preContainersSnap = hasContainers ? ctx.containers.map((c) => ({ ref: c, depth: c.depth, closed: c.closed })) : [];
+  const preActiveContainers = hasContainers ? ctx.containers.filter((c) => !c.closed) : [];
+  const preHiders = hasWrappers ? placementFrom(preWrappers, preActiveContainers).filter((w) => w.covers || w.held === true) : [];
+  const prefix = hasWrappers ? preWrappers.map(wrapperTag).join('') : '';
+  if (hasWrappers) chargeWrapperWork(ctx, preWrappers, prefix);
+
+  const restoreState = (): void => {
+    ctx.wrappers = preWrappers;
+    ctx.afeOff = preAfeOff;
+    for (const s of preContainersSnap) {
+      s.ref.depth = s.depth;
+      s.ref.closed = s.closed;
+    }
+  };
+
+  const primary = runInlineHtmlPass(ctx, node, blockTag, preWrappers, preAfeOff, prefix, ctx.containers, null);
+  if (primary.depthErr !== null) {
+    restoreState();
+    throw primary.depthErr;
+  }
+  if (primary.aborted) {
+    restoreState();
+    if (blockTag !== null) startBlock(ctx, blockTag);
+    withReopened(ctx, () => readUnlessHidden(ctx, () => {
+      const run: InlineRun = { text: '', links: [] };
+      inlineChildren(ctx, node.children, run, blockLine);
+      const text = strictNormalize(run.text);
+      if (text !== '') {
+        push(ctx, node.type === 'heading'
+          ? { type: 'heading', text, ...shownField(run.text), depth: node.depth, links: run.links, ...(listItem ? { list: listItem } : {}) }
+          : { type: listItem ? 'listItem' : 'paragraph', text, ...shownField(run.text), links: run.links, ...(listItem ? { list: listItem } : {}) }, node);
+      }
+    }));
+    return;
+  }
+
+  ctx.wrappers = primary.stack;
+  ctx.afeOff = primary.reopen;
+  if (ctx.wrappers.length > ctx.maxDepth) throw new HtmlDepthError(ctx.wrappers.length, ctx.maxDepth);
+  for (const lift of primary.pendingLifts) liftedHider(ctx, lift.id, lift.innerC, lift.innerS);
+
+  if (preHiders.length > 0 && resolveInlineHtmlHold(ctx, node, blockTag, listItem, preWrappers, preAfeOff, preContainersSnap, preActiveContainers, preHiders, prefix, primary)) {
+    return;
+  }
+  emitInlineHtmlPass(ctx, node, listItem, primary, ctx.blocks, ctx.issues);
+}
 
 /** The text of an HTML fragment as a parser sees it, its text nodes joined with a space and not normalized: comments and
  * machinery elements excluded. */
-function visibleText(fragment: string, dropStrayParts: boolean): string {
+function visibleText(fragment: string, dropStrayParts: boolean, heldPrefixEnd = 0): string {
   const parts: string[] = [];
   // The mode says where the nodes stand, read the way html.ts reads a table the page hides (0.2.52, T1 of Tek-958):
   // 'open' anywhere else; 'table' in the structure of a hidden table, row group or row, where a cell or caption is
@@ -1296,8 +1999,9 @@ function visibleText(fragment: string, dropStrayParts: boolean): string {
       if (node instanceof Text) parts.push(node.data);
       else if (node instanceof Element) {
         const name = node.name.toLowerCase();
-        const hides = node.attribs['hidden'] !== undefined || node.attribs['aria-hidden'] === 'true' || opensExcludedSubtree(name, node.attribs);
+        const hides = node.attribs['hidden'] !== undefined || node.attribs['aria-hidden'] === 'true' || opensExcludedSubtree(name, node.attribs, FOREIGN_NS.get(node) ?? 0);
         if (name === 'table') {
+          if (heldPrefixEnd > 0 && node.startIndex !== null && node.startIndex < heldPrefixEnd && node.attribs[HELD_MARK] !== undefined) continue;
           walk(node.children, hides ? 'table' : 'open');
           continue;
         }
@@ -1316,7 +2020,7 @@ function visibleText(fragment: string, dropStrayParts: boolean): string {
       }
     }
   };
-  walk(parseHtmlDocument(fragment, {}, false, undefined, dropStrayParts).children);
+  walk(parseHtmlDocument(fragment, heldPrefixEnd > 0 ? { withStartIndices: true } : {}, false, undefined, dropStrayParts).children);
   return parts.join(' ');
 }
 

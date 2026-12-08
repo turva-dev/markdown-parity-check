@@ -1,7 +1,7 @@
 // HTML main-content extraction into the shared block model. Uses htmlparser2 (parsing) and css-select
 // (selectors). No JavaScript is executed; dynamic pages are compared as served.
 
-import { FOREIGN_NODES, parseHtmlDocument, ParseDepthStop } from './endtag.js';
+import { FOREIGN_NODES, FOREIGN_NS, parseHtmlDocument, ParseDepthStop } from './endtag.js';
 import { selectAll, selectOne } from 'css-select';
 import { Element, Text, type AnyNode, type ChildNode, type Document, type ParentNode } from 'domhandler';
 import type { Block, Extraction, ExtractionIssue, Link, ListInfo } from './model.js';
@@ -26,6 +26,9 @@ export interface HtmlExtractOptions {
   /** Internal, with fragment: a table part's start tag outside any table is dropped, as on a page (0.2.54). The Markdown
    * extractor sets it where the raw block is read with every element still open around it, or with no table open. */
   dropStrayParts?: boolean;
+  /** Internal, with fragment: end offset in `source` of the synthetic wrapper prefix written by markdown.ts so a held
+   * `<table>` from that prefix stays hidden with its foster-parented content inside its detached hidden ancestor. */
+  heldPrefixEnd?: number;
 }
 
 export class HtmlExtractError extends Error {
@@ -69,6 +72,11 @@ export function nestingDepth(node: ParentNode): number {
 }
 
 const SKIP_TAGS = new Set(['script', 'style', 'noscript', 'template', 'nav', 'iframe', 'svg', 'canvas', 'object', 'embed', 'map', 'form', 'button', 'input', 'select', 'textarea', 'dialog']);
+function isSkippedTag(el: Element): boolean {
+  if (!SKIP_TAGS.has(el.name)) return false;
+  const ns = FOREIGN_NS.get(el) ?? 0;
+  return ns === 0 || (el.name === 'svg' && ns === 1);
+}
 const SKIP_ROLES = new Set(['navigation', 'banner', 'contentinfo', 'complementary', 'search', 'menu', 'menubar', 'dialog']);
 // The roles of WAI-ARIA 1.2 that a page can name. The role attribute is a list of tokens, and the first one that is
 // a known role is the role of the element; a token the list does not know is a fallback that is passed over.
@@ -95,8 +103,8 @@ function hasSkippedRole(role: string | undefined): boolean {
 /** Whether an opening tag starts a subtree this extraction leaves out: the tag and role lists of isSkipped. The
  * Markdown side asks it for inline raw HTML, so a button or a script in a Markdown paragraph is left out the way
  * it is in an HTML paragraph (0.2.22, found by an outside review 2026-10-02). */
-export function opensExcludedSubtree(name: string, attribs: Record<string, string>): boolean {
-  if (SKIP_TAGS.has(name)) return true;
+export function opensExcludedSubtree(name: string, attribs: Record<string, string>, ns = 0): boolean {
+  if (SKIP_TAGS.has(name) && (ns === 0 || (name === 'svg' && ns === 1))) return true;
   return hasSkippedRole(attribs['role']);
 }
 export const BLOCK_TAGS = new Set(['address', 'article', 'aside', 'blockquote', 'details', 'summary', 'dd', 'dl', 'dt', 'div', 'fieldset', 'figcaption', 'figure', 'footer', 'header', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hgroup', 'hr', 'li', 'main', 'ol', 'p', 'pre', 'section', 'table', 'ul', 'body', 'html', 'center', 'tr', 'td', 'th', 'thead', 'tbody', 'tfoot', 'caption']);
@@ -133,6 +141,8 @@ interface Ctx {
   /** Coverage issues found deep in the walk (a spanned table, a reversed list); shares the array extractHtml
    * returns, the way pickRoot already pushes EXTRACTION_MULTIPLE_ROOTS into it (0.2.16). */
   issues: ExtractionIssue[];
+  /** End offset in `source` of markdown.ts's synthetic wrapper prefix (0 outside fragment mode). */
+  heldPrefixEnd: number;
 }
 
 function lineOf(ctx: Ctx, node: AnyNode): number | undefined {
@@ -285,7 +295,7 @@ function visibleCode(nodes: ChildNode[], profile: 'generic' | 'starlight' = 'gen
 }
 
 function isSkipped(el: Element, root: Element, profile: 'generic' | 'starlight' = 'generic', ignoreHidden = false): boolean {
-  if (SKIP_TAGS.has(el.name) && !(profile === 'starlight' && el.name === 'iframe' && iframeLink(el))) return true;
+  if (isSkippedTag(el) && !(profile === 'starlight' && el.name === 'iframe' && iframeLink(el))) return true;
   if (hasSkippedRole(el.attribs['role'])) return true;
   if (el.attribs['hidden'] !== undefined && !ignoreHidden) return true;
   const asideTitle = profile === 'starlight' && el.name === 'p' && hasClass(el, 'starlight-aside__title')
@@ -390,11 +400,11 @@ function flushRun(ctx: Ctx, run: InlineRun, container: Element, type: 'paragraph
 function isBlockAnchor(ctx: Ctx, el: Element): boolean {
   if (el.name !== 'a' || el.attribs['href'] === undefined) return false;
   if (isSkipped(el, ctx.root, ctx.profile)) return false;
-  return el.children.some((c) => c instanceof Element && isBlockEl(c) && !SKIP_TAGS.has(c.name) && !isSkipped(c, ctx.root, ctx.profile));
+  return el.children.some((c) => c instanceof Element && isBlockEl(c) && !isSkippedTag(c) && !isSkipped(c, ctx.root, ctx.profile));
 }
 
 function hasBlockChild(ctx: Ctx, el: Element): boolean {
-  return el.children.some((c) => c instanceof Element && ((isBlockEl(c) && !SKIP_TAGS.has(c.name)) || isBlockAnchor(ctx, c)));
+  return el.children.some((c) => c instanceof Element && ((isBlockEl(c) && !isSkippedTag(c)) || isBlockAnchor(ctx, c)));
 }
 
 /** Walks the children of a block anchor as blocks, then records the anchor's link on every block that came out of
@@ -592,7 +602,7 @@ function taskState(li: Element, profile: 'generic' | 'starlight' = 'generic'): b
     // same item (found by an outside review 2026-09-28).
     if (!(node instanceof Element) || node.name === 'ul' || node.name === 'ol') continue;
     // The checkbox itself is the one skipped tag whose state is wanted; a hidden one is still ignored.
-    if (node.name === 'input' && (node.attribs['type'] ?? '').toLowerCase() === 'checkbox') {
+    if (node.name === 'input' && !FOREIGN_NODES.has(node) && (node.attribs['type'] ?? '').toLowerCase() === 'checkbox') {
       // The checkbox's own role counts as well: a checkbox with an excluded role (navigation, dialog and the rest of
       // SKIP_ROLES) is left out like any other element with that role, so it cannot answer for the item (MP-10).
       if (hiddenAttr(node) || hasSkippedRole(node.attribs['role'])) continue;
@@ -823,8 +833,9 @@ function fosterOf(ctx: Ctx, nodes: ChildNode[], allowed: Set<string>, under: boo
       if (!(node instanceof Element)) continue;
       if (!allowed.has(node.name)) {
         if (under && (node.name === 'td' || node.name === 'th')) continue;
-        if (node.name === 'table' && isSkipped(node, ctx.root, ctx.profile)) out.push(...hiddenTableFoster(ctx, node));
-        else if (!isSkipped(node, ctx.root, ctx.profile)) out.push(node);
+        if (node.name === 'table' && isSkipped(node, ctx.root, ctx.profile)) {
+          if (!isHeldTable(ctx, node)) out.push(...hiddenTableFoster(ctx, node));
+        } else if (!isSkipped(node, ctx.root, ctx.profile)) out.push(node);
       } else if (ROW_GROUP_TAGS.has(node.name)) scan(node.children, GROUP_CHILD_TAGS, under || isSkipped(node, ctx.root, ctx.profile));
       else if (node.name === 'tr') scan(node.children, ROW_CHILD_TAGS, under || isSkipped(node, ctx.root, ctx.profile));
       else if (node.name === 'colgroup') scan(node.children, COLGROUP_CHILD_TAGS, under || isSkipped(node, ctx.root, ctx.profile));
@@ -837,6 +848,14 @@ function fosterOf(ctx: Ctx, nodes: ChildNode[], allowed: Set<string>, under: boo
 // The parts of a table's structure. A browser that meets one inside content it moved out of a table puts it back into
 // that table (the start tag clears the stack back to the table), so inside what a hidden table shows they stay hidden.
 const TABLE_PART_TAGS = new Set(['caption', 'colgroup', 'col', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th']);
+const HELD_TABLE_MARK = 'data-markdown-parity-check-held';
+
+function isHeldTable(ctx: Ctx, el: Element): boolean {
+  return ctx.heldPrefixEnd > 0
+    && el.startIndex !== null
+    && el.startIndex < ctx.heldPrefixEnd
+    && el.attribs[HELD_TABLE_MARK] !== undefined;
+}
 
 /**
  * What a browser shows of a table the page hides: the content it moves out in front of the table (foster parenting),
@@ -867,7 +886,7 @@ function hiddenTableFoster(ctx: Ctx, table: Element): ChildNode[] {
 /** The nodes with every table the page hides replaced by what a browser shows of it (hiddenTableFoster); the same
  * array when there is none. */
 function withFoster(ctx: Ctx, nodes: ChildNode[]): ChildNode[] {
-  const hiddenTable = (n: ChildNode): n is Element => n instanceof Element && n.name === 'table' && isSkipped(n, ctx.root, ctx.profile);
+  const hiddenTable = (n: ChildNode): n is Element => n instanceof Element && n.name === 'table' && isSkipped(n, ctx.root, ctx.profile) && !isHeldTable(ctx, n);
   if (!nodes.some(hiddenTable)) return nodes;
   const out: ChildNode[] = [];
   const add = (n: ChildNode): void => {
@@ -958,7 +977,7 @@ function closestTable(el: Element): Element | null {
 /** Whether the page hides an element: it or an ancestor carries hidden or aria-hidden, or sits in a template. */
 function hiddenInPage(el: Element): boolean {
   for (let cur: ParentNode | null = el; cur instanceof Element; cur = cur.parent) {
-    if (hiddenAttr(cur) || cur.name === 'template') return true;
+    if (hiddenAttr(cur) || (cur.name === 'template' && !FOREIGN_NODES.has(cur))) return true;
   }
   return false;
 }
@@ -969,7 +988,7 @@ function hiddenInPage(el: Element): boolean {
  * (the maintainer's decision of 2026-10-02). A form with a left-out role still counts. */
 function inExcludedSubtree(el: Element): boolean {
   for (let cur: ParentNode | null = el; cur instanceof Element; cur = cur.parent) {
-    if (cur.name === 'form' && cur !== el && !hasSkippedRole(cur.attribs['role'])) continue;
+    if (cur.name === 'form' && !FOREIGN_NODES.has(cur) && cur !== el && !hasSkippedRole(cur.attribs['role'])) continue;
     if (isSkipped(cur, el)) return true;
   }
   return false;
@@ -1063,7 +1082,7 @@ function baseIsInert(base: Element): boolean {
   let integration = false;
   for (let p: ParentNode | null = base.parent; p instanceof Element; p = p.parent) {
     const name = p.name.toLowerCase();
-    if (INERT_BASE_ANCESTORS.has(name)) return true;
+    if (INERT_BASE_ANCESTORS.has(name) && !FOREIGN_NODES.has(p)) return true;
     if (name === 'svg' || name === 'math') {
       if (!integration) return true;
       integration = false;
@@ -1153,7 +1172,7 @@ export function extractHtml(source: string, options: HtmlExtractOptions = {}): E
     if (c === 10 || (c === 13 && source.charCodeAt(i + 1) !== 10)) lineStarts.push(i + 1);
   }
   if (profile === 'starlight') notes.push('Starlight profile: all associated tab panels are compared, including inactive panels; Expressive Code line boundaries and aside titles are retained.');
-  const ctx: Ctx = { profile, base, source, lineStarts, blocks: [], notes, root, listBase: 0, ordinals: new Map(), segments: new Map(), paths: new Map(), fosterOfHidden: new Map(), hiddenParts: new Set(), issues };
+  const ctx: Ctx = { profile, base, source, lineStarts, blocks: [], notes, root, listBase: 0, ordinals: new Map(), segments: new Map(), paths: new Map(), fosterOfHidden: new Map(), hiddenParts: new Set(), issues, heldPrefixEnd: options.fragment ? (options.heldPrefixEnd ?? 0) : 0 };
   // A selector that picks a heading, list item, table or pre keeps that block type, so the root goes
   // through handleBlock. Every other root is read as a container, a list included. Since 0.2.51 (F30 of the outside
   // review of 2026-12-05) handleBlock's list branch is the container walk as well, so a root list and a nested list

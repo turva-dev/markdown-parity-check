@@ -335,10 +335,10 @@ describe('regressions from the 2026-09-10 review, round 2', () => {
     const m = extractMarkdown('Use <a href="/api">`fetch()` <img alt="icon" src="/i.png"></a> and <em>more</em><br>here.\n');
     assert.equal(m.blocks[0]?.text, 'Use fetch() icon and more here.');
     assert.deepEqual(m.blocks[0]?.links.map((l) => [l.text, l.rawHref]), [['fetch() icon', '/api']]);
-    // Unclosed anchor: coverage warning, strict fails, text is kept.
+    // Unclosed anchor links the rest of the paragraph without a coverage warning.
     const open = compare(extractHtml('<main><p>Read docs now.</p></main>'), extractMarkdown('Read <a href="/x">docs now.\n'));
-    assert.deepEqual(codes(open.findings), ['MARKDOWN_INLINE_HTML_UNSUPPORTED']);
-    assert.equal(open.findings[0]?.severity, 'warning');
+    assert.deepEqual(codes(open.findings), ['LINK_ADDED']);
+    assert.equal(open.findings[0]?.severity, 'error');
     assert.equal(open.findings[0]?.markdown?.line, 1);
   });
 });

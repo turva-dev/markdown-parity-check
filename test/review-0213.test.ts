@@ -61,7 +61,8 @@ describe('F05: the main content and hidden content', () => {
     const nested = check(page('<p>Allowed.</p>'), 'Allowed<span hidden> <span>inner</span> tail</span>.\n');
     assert.deepEqual(nested.codes, []);
     const open = check(page('<p>Allowed restriction.</p>'), 'Allowed <span hidden>restriction.\n');
-    assert.ok(open.codes.includes('MARKDOWN_INLINE_HTML_UNSUPPORTED:warning'), open.codes.join());
+    assert.ok(open.codes.includes('TEXT_CHANGED:error'), open.codes.join());
+    assert.ok(!open.codes.includes('MARKDOWN_INLINE_HTML_UNSUPPORTED:warning'), open.codes.join());
   });
 });
 
@@ -144,7 +145,15 @@ describe('the independent review before 0.2.13: time on long lists and unclosed 
   };
   const hidden = (n: number) => () => {
     const m = extractMarkdown(`Text ${'<span hidden>x '.repeat(n)}end.\n`, { baseUrl: BASE });
-    assert.ok(m.issues.length > 0);
+    assert.equal(m.blocks.length, 1);
+    if (n <= 1040) {
+      assert.equal(m.blocks[0]?.text, 'Text');
+      assert.deepEqual(m.issues, []);
+    } else {
+      assert.equal(m.blocks[0]?.text, `Text ${'x '.repeat(n)}end.`);
+      assert.equal(m.issues.length, n);
+      assert.ok(m.issues.every((i) => i.code === 'MARKDOWN_INLINE_HTML_UNSUPPORTED'));
+    }
   };
   it('a numbered list grows about linearly from 5 000 to 20 000 items', () => {
     list(1000)();
