@@ -1,7 +1,7 @@
 // An absolute oracle for the masking (0.2.43): a seeded generator writes user information in many forms, puts it in
 // every place a report or an error can repeat it, and asserts that the made-up password never appears in the text or
 // the JSON output. It does not compare two versions, so a leak that both versions share is found too. The shapes
-// that the README names as shown on purpose are classified in documentedShown() and counted, not asserted. The test
+// that docs/masking.md names as shown on purpose are classified in documentedShown() and counted, not asserted. The test
 // is light by default; ORACLE_CASES and ORACLE_SEED widen and move it (the larger runs of the release use them).
 // No request leaves the machine: the URL mode talks to a loopback server through an injected resolver.
 
@@ -82,8 +82,8 @@ function compose(f: Form): string {
 type Position = 'htmlText' | 'mdText' | 'mdAutolink' | 'htmlHref' | 'mdLink' | 'baseUrl' | 'timeoutMs' | 'selector' | 'htmlFile' | 'location' | 'numText' | 'numLink';
 
 /**
- * The shapes the README names as shown on purpose, so the oracle does not call them leaks. Only what the "Limits of the
- * method" paragraph names counts: a password that starts with "/" or with digits and "/"; a plain space or a no-break
+ * The shapes docs/masking.md names as shown on purpose, so the oracle does not call them leaks. Only what that file
+ * names counts: a password that starts with "/" or with digits and "/"; a plain space or a no-break
  * space right after the colon; a relative path "/user:password@host"; a scheme-less "user:password@host.example" with
  * no path, query or fragment behind the host and a host name of the scheme-less kind (and one with a bracketed IPv6
  * address, a trailing dot, no dot or a letter outside ASCII, which the scheme-less rule does not read); an address
@@ -92,7 +92,7 @@ type Position = 'htmlText' | 'mdText' | 'mdAutolink' | 'htmlHref' | 'mdLink' | '
 function documentedShown(f: Form, pos: Position): string | null {
   if (f.scheme === 'sip') return 'address scheme';
   const text = pos === 'htmlText' || pos === 'mdText' || pos === 'mdAutolink' || pos === 'numText';
-  // A password of digits only that is followed by white space reads as a port and text (README, limits).
+  // A password of digits only that is followed by white space reads as a port and text (docs/masking.md).
   if (f.numeric && /[ \u3000]/.test(f.pwMid)) return 'digits and white space';
   const md = pos === 'mdText' || pos === 'mdAutolink' || pos === 'mdLink' || pos === 'numText' || pos === 'numLink';
   // Markdown turns a backslash that stands before an ASCII punctuation mark into that mark before anything is read.
@@ -103,7 +103,7 @@ function documentedShown(f: Form, pos: Position): string | null {
   if (f.pwPrefix === '/' || f.pwPrefix === '1/') return 'password starts with / or digits and /';
   if (f.pwPrefix === ' ' || f.pwPrefix === '\u00a0' || f.pwPrefix === '\u3000' || f.pwPrefix === '\u2003') return 'space right after the colon';
   // A tab right after the colon in running text is exempt here. Since 0.2.50 report text is masked before its white
-  // space is collapsed, so with a scheme the tab is masked now; the exemption is wider than the one shape the README
+  // space is collapsed, so with a scheme the tab is masked now; the exemption is wider than the one shape docs/masking.md
   // shows (a scheme-less form with no path) and a leak of a tab after the colon in running text would not fail the oracle.
   if (f.pwPrefix === '\t' && text) return 'space right after the colon';
   // In running text the white space or invisible character at the start is dropped from the excerpt, so the word that

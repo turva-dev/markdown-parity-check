@@ -1,7 +1,7 @@
 // Regression tests for release 0.2.50: ten masking leaks found by the outside review of 2026-12-05 and checked by an
 // independent verifier (D3). Each leak case asserts that a made-up canary secret from the compared page is in neither
 // renderJson nor renderText, case-insensitively. A test whose name ends in "(control)" pins a shape that must be
-// shown as before (README, "Limits of the method"). The secret is a canary value, no real credential.
+// shown as before (docs/masking.md). The secret is a canary value, no real credential.
 // Findings: F43 and F54 (control character in a GFM e-mail autolink), F46 (quote or parenthesis in the user
 // information), F47 ("]" read as the end of a host), F49 (host name of a file base), F50 (a shorter span licenses
 // skipping the token reading), F51 (parenthesized user name and white space), F52 (maskUrl), F53 (DEL and C1 in a link

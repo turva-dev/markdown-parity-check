@@ -1382,7 +1382,7 @@ const EDGE_INVISIBLE = new RegExp('^[\\s\\x7f-\\x9f' + String.fromCharCode(0x85,
  *   "@" in the user name as in `erik@:secret@host/p`. The parser resolves each of them as a path, and maskBareUserinfo
  *   needs a label. Only *** is shown (independent rerun of 0.2.41, 2026-11-22).
  *
- * Not masked, and named in the README: a password that starts with "/" or with digits and "/", as in
+ * Not masked, and named in docs/masking.md: a password that starts with "/" or with digits and "/", as in
  * `https://user:/secret@host`, which the parser reads as a host, a port and a path and which text alone cannot tell
  * from a path that holds an "@", such as `https://localhost:8080/team@example.com`; and a relative path such as
  * `/user:secret@host`, which both readers take as a path.

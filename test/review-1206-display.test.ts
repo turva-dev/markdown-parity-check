@@ -5,7 +5,7 @@
 // order). The cases are the meter's leak cases and controls. A leak test asserts that a canary secret of the compared
 // page is absent, case-insensitively, from the run() findings and from renderJson and renderText (and from redactText
 // where the meter checks it). A test whose name ends in "(control)" pins output that must not change, or a shape the
-// README documents as shown ("Limits of the method": a plain space right after the colon is read as text). The last
+// docs/masking.md documents as shown (a plain space right after the colon is read as text). The last
 // describe checks that the CLI does not mask the findings a second time after the worker thread. All secrets are
 // canary values, no real credential.
 
@@ -117,7 +117,7 @@ describe('F19: numeric credentials after U+2028, U+2029 and U+000B in a changed 
 
   it('shows the values after U+000B as with a plain space, the documented shape (control)', () => {
     // The normalisation turns U+000B into a plain space, and a plain space right after the colon is read as text:
-    // README, "Limits of the method". The shown output is pinned as it is; this is no leak to fix.
+    // docs/masking.md. The shown output is pinned as it is; this is no leak to fix.
     const s = t(url, '\u000b');
     assert.ok(sec.some((x) => has(all(s), x)), all(s).slice(0, 600));
   });
@@ -139,7 +139,7 @@ describe('F29: LINK_MISSING does not show a password from <a><pre> or an iframe 
   });
 
   it('shows a password after a plain space in the Markdown, the documented shape (control)', () => {
-    // README, "Limits of the method": a plain space right after the colon is read as text, so the Markdown side
+    // docs/masking.md: a plain space right after the colon is read as text, so the Markdown side
     // shows it. The shown output is pinned as it is.
     const s = compare(frame, `# T\n\n- One\n\nhttps://user: ${T}@host.example/p\n`, { strict: true, htmlProfile: 'starlight' });
     assert.ok(has(all(s), T), all(s).slice(0, 600));

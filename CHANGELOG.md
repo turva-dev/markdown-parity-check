@@ -2,6 +2,14 @@
 
 Each section is the change list of one release. The release workflow uses the section of the released version as the GitHub release notes and stops the release when that section is missing.
 
+## 0.2.58 (2026-12-08)
+
+A documentation release. The README is shorter, and the masking rules of the reports have a file of their own. The comparison, the masking and the command line work as in 0.2.57.
+
+- The README is 38 141 bytes, down from 47 742. Sentences that said the same thing twice are merged, and the warnings of the comparison are a list. The hosted page section no longer describes the page's buttons or where the page states its limit. Remarks about what the test suite runs, about when a README change reaches the npm page and a ratio that the listed table timings already show are gone.
+- The masking rules moved from the README section Limits of the method to [docs/masking.md](https://github.com/turva-dev/markdown-parity-check/blob/main/docs/masking.md). Their wording is unchanged with two exceptions. The two paragraphs after the new opening of the file start with "The masking" where the README had "It", and the first of them no longer carries the sentences that now open the file and the README summary, or its pointer to the paragraphs below. The README keeps a summary and a link, and SECURITY.md now points to the new file.
+- Comments in `src/normalize.ts` and in three test files that pointed to the README for the masking rules now point to docs/masking.md. A comment in `src/` reaches `dist/`, so the published code differs from 0.2.57 in that one comment and in the version string.
+
 ## 0.2.57 (2026-12-08)
 
 Fixes for most of the shapes that the 0.2.56 README named under Limits of the method, a change in how inline HTML in a Markdown paragraph or heading is read, and faster paths for deep pages, while inline HTML in Markdown became somewhat slower. Each shape fix has regression tests that fail on 0.2.56. The fixes change which inputs pass, in both directions. A Markdown paragraph that leaves an element open now hides or shows the text after it as a browser does, so some documents that passed with a warning now fail with an error, and some that failed now pass. The bullets below give an example of each. Some paragraphs that 0.2.56 read are now rejected at the nesting depth limit.

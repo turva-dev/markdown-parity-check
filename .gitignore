@@ -15,6 +15,7 @@
 !/docs/
 /docs/*
 !/docs/starlight.md
+!/docs/masking.md
 THREAT_MODEL.md
 VULN-FINDINGS*
 *.pem
