@@ -143,10 +143,104 @@ function cutText(t: string, max: number): string {
  * cut. A text built for display from a raw text must reach it raw, or keep a shown text made by shownNormalize: a
  * tab, a line break, U+2028 or U+2029 after the colon of "https://user:<tab>secret@host/p" that strictNormalize has
  * already turned into a plain space reads as prose, and the password reached a report (findings F5, F29, F37, F40 and
- * F44 of the outside review of 2026-12-05). Display only.
+ * F44 of the outside review of 2026-12-05). The tab after the colon of a scheme-less "user:<tab>secret@host/p" is
+ * removed here too, as shownNormalize does for a paragraph, so a code block, a front matter value and a raw HTML block
+ * are shown masked like the paragraph (0.2.59, n15 and n51 of the review of 2026-12-10). Display only.
  */
 export function displayText(raw: string): string {
-  return redactText(strictNormalize(dropAuthorityControls(raw)));
+  // The user information the authority rules read on the raw text is masked first: after dropAuthorityControls a tab that
+  // stood right after the colon is gone and a plain space that followed it reads as prose ("https://user:<tab> pw@host/p",
+  // 0.2.59, QA of the fixes of 2026-12-10), where the raw text, as redactText reads it, hides the password.
+  return redactText(strictNormalize(dropColonTabs(dropAuthorityControls(maskTabbedUserinfo(raw)))));
+}
+
+/** The text of a display that is built from parts, as an excerpt shows it. The parts join with a space, which reads as the
+ * end of a word, but GFM cuts "postgres://user:secret@host/db" into a text, an e-mail address and a text, and a user
+ * information split by an element ("https://user:" and a span that holds the password) reads as prose when the parts join
+ * with a space, so the password reached the excerpt (0.2.59, n52 of the review of 2026-12-10). When the parts joined
+ * without a separator hide more user information than the parts joined with a space, that reading is the one shown. The
+ * result is raw text for excerpt, which masks it. Display only. */
+export function displayJoin(parts: readonly string[]): string {
+  const n = parts.length;
+  if (n < 2 || !parts.some((p) => p.includes('@'))) return parts.join(' ');
+  // What a paragraph with the same text would show: only a reading that displayText itself masks counts, so "Bob" and
+  // ":bob@corp.com" in two elements are read as a paragraph reads "Bob:bob@corp.com", which it shows.
+  // A mask counts, and so does an at sign that the display dropped together with its user information.
+  const ats = (s: string): number => s.split('@').length - 1;
+  const hidden = (t: string): number => {
+    const shown = displayText(t);
+    return maskCount(shown) - maskCount(t) + ats(t) - ats(shown);
+  };
+  // A chain is a run of parts that follow one another with no white space at their boundaries: a paragraph with the same text
+  // reads it as one piece, so the chain is joined without a space when that reading hides user information that the space
+  // reading does not, and the boundaries it does not need keep the space (0.2.59, QA of the fixes of 2026-12-10: "l" and
+  // "key: value" must not become "lkey: value", and "me" and ":jane@example.com" read as the paragraph "me:jane@example.com").
+  const joins = (i: number): boolean => parts[i] !== '' && parts[i + 1] !== '' && !/\s$/u.test(parts[i]!) && !/^\s/u.test(parts[i + 1]!);
+  const glued: boolean[] = new Array<boolean>(n - 1).fill(false);
+  // The tags of a chain that was joined are left out of the excerpt: the slash of a closing tag would end the address that the
+  // joined text hides, and a tag of a footnote is markup noise, not text the page shows.
+  const dropped: boolean[] = new Array<boolean>(n).fill(false);
+  // The reading of a chain leaves out the parts that are a tag ("<b>", "</b>"): a paragraph has no tag in it, and the slash of
+  // a closing tag must not make "Bob</b>:bob@corp.com" read as an address. A tag between two parts joins them only when both
+  // of its boundaries are joined.
+  const isTag = (p: string): boolean => /^<\/?[A-Za-z][^<>]*>$/u.test(p);
+  const readText = (from: number, to: number, all: boolean | null, reading = true): string => {
+    let t = '';
+    let first = true;
+    let g = true;
+    for (let j = from; j <= to; j++) {
+      if (j > from) g = g && (all === null ? glued[j - 1]! : all);
+      if (isTag(parts[j]!) && (reading || dropped[j]!)) continue;
+      t += first ? parts[j]! : (g ? '' : ' ') + parts[j]!;
+      first = false;
+      g = true;
+    }
+    return t;
+  };
+  for (let i = 0; i < n - 1; ) {
+    if (!joins(i)) {
+      i++;
+      continue;
+    }
+    let to = i;
+    while (to < n - 1 && joins(to)) to++;
+    if (parts.slice(i, to + 1).some((p) => p.includes('@'))) {
+      const goal = hidden(readText(i, to, true));
+      if (goal > hidden(readText(i, to, false))) {
+        for (let k = i; k < to; k++) glued[k] = true;
+        // Each boundary the reading does not need goes back to a space, in chains short enough to try them.
+        if (to - i <= 64) {
+          for (let k = i; k < to; k++) {
+            glued[k] = false;
+            if (hidden(readText(i, to, null)) < goal) glued[k] = true;
+          }
+        }
+        for (let j = i; j <= to; j++) if (isTag(parts[j]!)) dropped[j] = true;
+      }
+    }
+    i = to;
+  }
+  return readText(0, n - 1, null, false);
+}
+
+// The named character references that stand for an ASCII punctuation mark of an address. A numeric reference is decoded
+// whatever its mark. The full table of HTML is not carried: these are the names a written-out address uses.
+const PUNCTUATION_REFERENCES: Record<string, string> = {
+  colon: ':', sol: '/', bsol: '\\', commat: '@', period: '.', num: '#', quest: '?', equals: '=', amp: '&', lpar: '(', rpar: ')',
+  excl: '!', comma: ',', semi: ';', plus: '+', percnt: '%', ast: '*', lowbar: '_', lsqb: '[', rsqb: ']', tab: '\t', newline: '\n',
+  quot: '"', apos: "'", lt: '<', gt: '>', dollar: '$', hyphen: '-', dash: '-',
+};
+
+/** The text with its numeric character references and the named ones of PUNCTUATION_REFERENCES decoded, for the reading of
+ * an address that a Markdown source writes with references (0.2.59, n54 of the review of 2026-12-10). A reference it does
+ * not know stays as written. */
+export function decodeBasicReferences(text: string): string {
+  if (!text.includes('&')) return text;
+  return text.replace(/&(?:#([0-9]{1,7})|#[xX]([0-9a-fA-F]{1,6})|([A-Za-z]{2,10}));/g, (whole, dec: string | undefined, hex: string | undefined, name: string | undefined) => {
+    if (name !== undefined) return PUNCTUATION_REFERENCES[name] ?? whole;
+    const code = dec !== undefined ? parseInt(dec, 10) : parseInt(hex!, 16);
+    return code > 0 && code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff) ? String.fromCodePoint(code) : whole;
+  });
 }
 
 // URL-like runs inside free text: absolute URLs, www. hosts, and root-relative paths that carry a query
@@ -595,11 +689,27 @@ export function maskParenUserinfo(text: string): string {
   for (let m = nextParenUserinfo(text, pos); m !== null; m = nextParenUserinfo(text, pos)) {
     // A secret that ends at white space instead of an "@" may go on after it ("https://(user):pass secret@host"): the colon
     // stays, so the rule for an authority that holds white space after its colon reads the rest (0.2.50, F51).
-    const noAt = m.end === m.secretEnd && m.end < text.length && /\s/u.test(text.charAt(m.end));
+    // A closing parenthesis, a quote or an opening parenthesis ends the secret as white space does, and the secret may go on
+    // behind it when a space and an "@" follow in the same authority: https://(user):a) secret@host/p (0.2.59, n60).
+    const noAt = m.end === m.secretEnd && m.end < text.length && (/\s/u.test(text.charAt(m.end)) || (')\'"('.includes(text.charAt(m.end)) && spaceThenAt(text, m.end)));
     out += text.slice(pos, m.start) + (noAt ? `${m.scheme}://***:***` : `${m.scheme}://***@`);
     pos = m.end;
   }
   return out + text.slice(pos);
+}
+
+/** Whether white space and then an "@" follow position `from` before the first slash, backslash, question mark or number
+ * sign, within the scan window of the secret. */
+function spaceThenAt(text: string, from: number): boolean {
+  const limit = Math.min(text.length, from + PAREN_USERINFO_SCAN);
+  let space = false;
+  for (let i = from + 1; i < limit; i++) {
+    const c = text.charCodeAt(i);
+    if (c === 0x2f || c === 0x5c || c === 0x3f || c === 0x23) return false;
+    if (isSpaceCode(c)) space = true;
+    else if (c === 0x40 && space) return true;
+  }
+  return false;
 }
 
 /** Whether position `at` falls inside the parenthesized name or the secret of a nextParenUserinfo match, the same
@@ -813,8 +923,17 @@ function indexOfBareSlashes(text: string, from: number, limit: number): number {
  * It is for display only. The comparison keys come from strictNormalize alone, as in 0.2.38, because removing the
  * white space there made two texts that differ only in the kind of white space compare unequal, and the reverse. */
 export function shownNormalize(raw: string): string | undefined {
-  const dropped = dropColonTabs(dropAuthorityControls(raw));
+  // The same first step as displayText: a tab and then a plain space after the colon ("https://user:<tab> pw@host/p") read as
+  // user information on the raw text, and the collapse of the white space would turn the pair into the space of prose.
+  const dropped = dropColonTabs(dropAuthorityControls(maskTabbedUserinfo(raw)));
   return dropped === raw ? undefined : strictNormalize(dropped);
+}
+
+/** The user information that a tab right after a colon opens, read on the raw text with the white space inside it, so that a
+ * plain space behind the tab does not turn it into prose ("https://user:<tab> pw@host/p"). A text without a colon and a tab
+ * is returned as it is, so no other white space is read as user information here. Display only. */
+function maskTabbedUserinfo(raw: string): string {
+  return raw.includes('@') && COLON_TAB.test(raw) ? maskAuthorityUserinfo(raw, true) : raw;
 }
 
 const COLON_TAB = new RegExp(':(?:' + CONTROL_CHARS.source + ')*\\t', 'u');
@@ -853,18 +972,48 @@ export function shownField(raw: string): { shown?: string } {
 const CONTROL_WHITE_SPACE = /[\t\n\v\f\r\u2028\u2029]/;
 
 /**
- * Removes a tab, a vertical tab, a form feed, a line feed or a carriage return from the user information of a
+ * Removes a tab, a vertical tab, a form feed, a line feed, a carriage return, U+2028 or U+2029 from the user information of a
  * "scheme://authority" when it is a credential, in a text that is only displayed, before the white space is
  * collapsed into a plain space. It is never part of a comparison key. The URL
- * parser drops a tab, a line feed and a carriage return from an address, and none of the five can stand in a user
+ * parser drops a tab, a line feed and a carriage return from an address, and none of the seven can stand in a user
  * name or a password a reader sees, but a plain space after the colon of "https://user: secret@host" makes the
  * masking read prose, so the password reached the report. Only an authority that ends at the first white space other
- * than these five is read, and only one that holds a colon in front of the last "@", which is not followed by a plain
+ * than these seven is read, and only one that holds a colon in front of the last "@", which is not followed by a plain
  * space and does not end a port: "https://example.com:8443" and a line break and then an address is text. Without
  * a colon only a tab, a vertical tab and a form feed count, because a line break between an address and an e-mail
- * address is ordinary text.
+ * address is ordinary text. When a colon is followed by a tab, or by a line break and an indented line, a plain space
+ * after it does not end the authority either (0.2.59, n16 and n58 of the review of 2026-12-10): "https://user:<tab>pass
+ * word@host/p" holds a password with a space, as "https://user:pass word@host/p" does for the masking that follows.
  */
 export function dropAuthorityControls(text: string): string {
+  return dropAuthorityControlsAs(text, () => '');
+}
+
+/** dropAuthorityControls with each removed piece of white space replaced by tabs of the same length, so that every position
+ * of the text stays and a reader of positions, such as the link test of the Markdown reading, sees the authority as the
+ * display does (0.2.59, n54). A tab does not end an authority for findUserinfoSpans. */
+export function keepAuthorityControls(text: string): string {
+  return dropAuthorityControlsAs(text, (removed) => '\t'.repeat(removed.length));
+}
+
+/** How firmly an authority that starts at `from` shows that a plain space belongs to its user information: 2 when a colon in it,
+ * before the first slash, backslash, question mark or number sign, is followed by a tab, a vertical tab or a form feed; 1 when a
+ * colon is followed by a line break, with or without an indented line, which "https://example.com:" at the end of a line and an
+ * indented sentence also are (0.2.59, QA of the fixes of 2026-12-10); else 0. */
+function colonControlLevel(text: string, from: number): number {
+  let level = 0;
+  for (let j = from; j < text.length; j++) {
+    const c = text.charCodeAt(j);
+    if (c === 0x2f || c === 0x5c || c === 0x3f || c === 0x23) break;
+    if (c !== 0x3a) continue;
+    const n = text.charCodeAt(j + 1);
+    if (n === 0x09 || n === 0x0b || n === 0x0c) return 2;
+    if (isLineBreakCode(n)) level = 1;
+  }
+  return level;
+}
+
+function dropAuthorityControlsAs(text: string, fill: (removed: string) => string): string {
   if (!CONTROL_WHITE_SPACE.test(text) || !text.includes('//')) return text;
   let out = '';
   let pos = 0;
@@ -890,15 +1039,38 @@ export function dropAuthorityControls(text: string): string {
     // The indentation after a line break belongs to the break (0.2.50, F5 of the outside review of 2026-12-05): a front
     // matter value continued on an indented line, "url: https://user:" and then "  secret@host/p", showed the password.
     let afterBreak = false;
+    // A plain space ends the authority, unless a colon in it is followed by a tab or an indented line (0.2.59): the
+    // password of "https://user:<tab>pass word@host/p" holds the space. Looked up once, at the first plain space. A colon
+    // that a line break alone follows counts only when the authority goes on to a slash, a question mark or a number sign
+    // behind the last "@": "https://example.com:" and a line break and then a sentence with an address is prose.
+    let colonLevel = 0;
+    let lookedAhead = false;
+    let lastAtBeforeSpace = -1;
+    let crossed = false;
+    let delimited = false;
     for (let e = from; e < text.length; e++) {
       const c = text.charCodeAt(e);
-      if (c === 0x2f || c === 0x5c || c === 0x3f || c === 0x23) break;
+      if (c === 0x2f || c === 0x5c || c === 0x3f || c === 0x23) {
+        delimited = true;
+        break;
+      }
       if (isLineBreakCode(c)) afterBreak = true;
       else if (afterBreak && c === 0x20) continue;
       else afterBreak = false;
-      if (isSpaceCode(c) && !isControlWhiteSpace(c)) break;
-      if (c === 0x40) lastAt = e;
+      if (isSpaceCode(c) && !isControlWhiteSpace(c)) {
+        if (!lookedAhead) {
+          lookedAhead = true;
+          colonLevel = colonControlLevel(text, from);
+          lastAtBeforeSpace = lastAt;
+        }
+        if (colonLevel === 0) break;
+        crossed = true;
+        continue;
+      }
+      // Past a plain space an at sign counts only as part of an address: "see me @ 5pm" is prose.
+      if (c === 0x40 && (!crossed || (!isSpaceCode(text.charCodeAt(e - 1)) && e + 1 < text.length && !isSpaceCode(text.charCodeAt(e + 1))))) lastAt = e;
     }
+    if (colonLevel === 1 && !delimited) lastAt = lastAtBeforeSpace;
     if (lastAt < 0) continue;
     let firstControl = -1;
     let lastColon = -1;
@@ -921,7 +1093,7 @@ export function dropAuthorityControls(text: string): string {
     if (lastColon >= 0 && isPortText(text, lastColon + 1, firstControl)) continue;
     if (firstControl > from && text.charCodeAt(firstControl - 1) === 0x5d && text.slice(from, firstControl).includes('[')) continue;
     if (!colonRule && lineBreak) continue;
-    out += text.slice(pos, from) + text.slice(from, lastAt).replace(/[\n\r\u2028\u2029][ \t]*|[\t\v\f]/g, '');
+    out += text.slice(pos, from) + text.slice(from, lastAt).replace(/[\n\r\u2028\u2029][ \t]*|[\t\v\f]/g, fill);
     pos = lastAt;
     from = lastAt + 1;
   }
@@ -1042,11 +1214,8 @@ export function findBareUserinfoSpans(source: string): UserinfoSpan[] {
       let ok = k < e && lastAt > b + 1 && isBareHostText(text, lastAt + 1, k);
       if (ok) {
         const d = text.charCodeAt(k);
-        if (d === 0x3f) {
-          let q = k + 1;
-          while (q < e && isParamChar(text.charCodeAt(q))) q++;
-          ok = q > k + 1 && q < e && text.charCodeAt(q) === 0x3d;
-        } else if (d === 0x23) ok = lastEquals > k;
+        if (d === 0x3f) ok = queryHoldsValue(text, k + 1, e);
+        else if (d === 0x23) ok = lastEquals > k;
       }
       if (ok) {
         const prev = i > s ? text.charCodeAt(i - 1) : -1;
@@ -1059,6 +1228,36 @@ export function findBareUserinfoSpans(source: string): UserinfoSpan[] {
     }
   }
   return spans;
+}
+
+/** Whether the query of a run, text[from, e) up to its number sign, holds an equals sign: "a query that holds a value" of
+ * docs/masking.md, whatever its name is made of (0.2.59, n61 of the review of 2026-12-10: ?a+b=1, ?=1, ?flag&a=1). A name
+ * that a space cuts, as in "?a b=1", counts when the next word holds the equals sign. */
+function queryHoldsValue(text: string, from: number, e: number): boolean {
+  // The scan stops at the next question mark or number sign, where another candidate of the run starts, so it stays linear.
+  for (let j = from; j < e; j++) {
+    const c = text.charCodeAt(j);
+    if (c === 0x3d) return true;
+    if (c === 0x3f || c === 0x23) return false;
+  }
+  if (e <= from || text.charCodeAt(e) !== 0x20) return false;
+  for (let j = e + 1; j < text.length; j++) {
+    const c = text.charCodeAt(j);
+    if (c === 0x3d) return true;
+    if (isSpaceCode(c)) return false;
+  }
+  return false;
+}
+
+/** maskBareUserinfo for a link target, which the URL parser reads without its tabs, line feeds and carriage returns: a
+ * "user:pass<tab>secret@host.example#a=b" has no run that the scan of the written text can read (0.2.59, n55). The text
+ * without them is read when the written text shows nothing to mask, and what it hides is shown without them. */
+export function maskBareTarget(target: string): string {
+  const direct = maskBareUserinfo(target);
+  if (direct !== target || !/[\t\n\r]/.test(target)) return direct;
+  const stripped = target.replace(/[\t\n\r]/g, '');
+  const viaStripped = maskBareUserinfo(stripped);
+  return viaStripped !== stripped ? viaStripped : direct;
 }
 
 /** Masks the user information of every "label:name@host/path" that findBareUserinfoSpans finds, and leaves the label,
@@ -1238,7 +1437,23 @@ export function hideUrlSecrets(text: string): string {
   // The control characters go first, as in redactText (0.2.50, F19 of the outside review of 2026-12-05): U+2028, U+2029
   // or a vertical tab in front of a numeric password or query value ended the URL run, and the number reached the
   // message of NUMBER_CHANGED. The result is display only, so removing them moves no comparison.
-  return rewriteUrlRuns(maskBareUserinfo(maskAuthorityUserinfo(maskMovedUserinfoTokens(maskParenUserinfo(stripControlChars(text))), true)), withoutUrlSecrets);
+  // maskAuthorityUserinfo runs once more after the rewrite, as in redactText: the rewrite brings a user information behind
+  // "//" that the first pass could not see, as in http://e/(s:\\name@?a=b (0.2.59, n56 of the review of 2026-12-10).
+  return maskAuthorityUserinfoReadingBackslash(rewriteUrlRuns(maskBareUserinfo(maskAuthorityUserinfo(maskMovedUserinfoTokens(maskParenUserinfo(stripControlChars(text))), true)), withoutUrlSecrets));
+}
+
+/** maskAuthorityUserinfo on a text whose backslashes are read as slashes, as the URL parser reads them, with the text itself left
+ * as written: the numbers of a report text come from it, and a backslash is no separator inside a number. */
+function maskAuthorityUserinfoReadingBackslash(text: string): string {
+  if (!text.includes('\\')) return maskAuthorityUserinfo(text, true);
+  const spans = findUserinfoSpans(text.replace(/\\/g, '/'), true);
+  let out = '';
+  let pos = 0;
+  for (const s of spans) {
+    out += text.slice(pos, s.from) + '***@';
+    pos = s.at + 1;
+  }
+  return out + text.slice(pos);
 }
 
 /**
@@ -1305,9 +1520,29 @@ export function resolveHref(rawHref: string, base: string | null): string | null
  * https://CORP\erik:secret@host/p and file:///user:secret@host/p, which are shown as that function shows them. An address
  * that maskHref has already masked by hand, with a visible ***@, keeps that output. */
 export function maskUrl(url: string): string {
-  const plain = maskBareUserinfo(maskHref(maskBareUserinfo(url)));
-  if (plain.includes('***@')) return plain;
-  return movedUserinfoMask(url) ?? plain;
+  const plain = maskBareUserinfo(maskHref(maskBareTarget(url)));
+  const moved = movedUserinfoMask(url);
+  if (moved === null) return plain;
+  // A "***@" in the result keeps the result, as before, unless the written authority holds a backslash, a question mark or a
+  // number sign in front of its last "@" (0.2.59, n59 of the review of 2026-12-10): the "***@" may be one that the first pass
+  // made out of a later "@", as in https://user:secret?a:b@host/p, or one that stood in the text, as in
+  // https://CORP\erik:secret@host/***@, and the password stood in front of it.
+  if (plain.includes('***@') && !delimiterBeforeLastAt(url)) return plain;
+  return moved;
+}
+
+/** Whether the authority that follows "scheme://" in a written address holds a backslash, a question mark or a number sign in
+ * front of its last "@" and in front of its first slash. False for every other shape, which keeps maskUrl's result. */
+function delimiterBeforeLastAt(written: string): boolean {
+  const h = urlParserInput(written).replace(EDGE_INVISIBLE, '');
+  const m = /^(?:[^\/\\?#@:]+:)?[\/\\]{2,}/.exec(h);
+  if (m === null) return false;
+  const tail = h.slice(m[0].length);
+  const lastAt = tail.lastIndexOf('@');
+  if (lastAt <= 0) return false;
+  const slash = tail.indexOf('/');
+  const end = slash >= 0 && slash < lastAt ? slash : lastAt;
+  return /[\\?#]/.test(tail.slice(0, end));
 }
 
 /** Masks query values, drops the fragment and removes user information of an absolute or relative href for

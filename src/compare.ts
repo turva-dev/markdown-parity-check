@@ -2,7 +2,7 @@
 
 import { align, resolveLimits, AlignmentLimitError, UNCERTAIN_THRESHOLD, type AlignmentLimits, type Pair } from './align.js';
 import type { Block, Extraction, Finding, FindingSide, Link } from './model.js';
-import { codeWhitespaceKey, excerpt, hrefDifference, looseNormalize, maskBareUserinfo, maskHref, movedUserinfoMask, redactText, relativeHrefExcludes, relativeHrefRelation, textKey, trimHref, visibleNumbers } from './normalize.js';
+import { codeWhitespaceKey, excerpt, hrefDifference, looseNormalize, maskBareTarget, maskBareUserinfo, maskHref, movedUserinfoMask, redactText, relativeHrefExcludes, relativeHrefRelation, textKey, trimHref, visibleNumbers } from './normalize.js';
 
 export interface Coverage {
   htmlBlocks: number;
@@ -84,7 +84,8 @@ const linkText = (l: Link, other?: Link) => (l.masked || other?.masked ? '***' :
 // movedUserinfoMask reads the written target first: a target such as `https:/user:secret@host.example/x` resolves
 // against a base of the same scheme into a path that holds the user information, and only the scheme is shown then.
 // A link resolved against a base that hides user information is shown as written (baseMasked, markBaseMaskedLinks).
-const linkHref = (l: Link, href: string) => (l.masked ? '***' : movedUserinfoMask(l.rawHref) ?? maskBareUserinfo(maskHref(maskBareUserinfo(l.baseMasked ? l.rawHref : href))));
+// maskBareTarget reads a target without its tabs, line feeds and carriage returns, as the URL parser does (0.2.59, n55).
+const linkHref = (l: Link, href: string) => (l.masked ? '***' : movedUserinfoMask(l.rawHref) ?? maskBareUserinfo(maskHref(maskBareTarget(l.baseMasked ? l.rawHref : href))));
 
 /**
  * Pairs the HTML block's links with the Markdown block's, in three steps.

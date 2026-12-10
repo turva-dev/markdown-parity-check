@@ -1032,8 +1032,10 @@ function pickRoot(doc: Document, selector: string | undefined, notes: string[], 
     // A candidate inside excluded content, such as an <article> inside a <nav>, is left out the same way: up to
     // 0.2.21 it became the root and the real body was never compared (0.2.22, found by an outside review 2026-10-02).
     const visible = shown.filter((el) => !inExcludedSubtree(el));
-    if (matches.length > shown.length) notes.push(`${matches.length - shown.length} hidden <${tag}> element(s) were not used as the main content.`);
-    if (shown.length > visible.length) notes.push(`${shown.length - visible.length} <${tag}> element(s) inside left-out content (navigation, a form, a dialog and the like) were not used as the main content.`);
+    // The name as the messages write it: an element name in angle brackets, a selector as it is ("<[role=main]>" is no element).
+    const shownTag = tag.startsWith('[') ? tag : `<${tag}>`;
+    if (matches.length > shown.length) notes.push(`${matches.length - shown.length} hidden ${shownTag} element(s) were not used as the main content.`);
+    if (shown.length > visible.length) notes.push(`${shown.length - visible.length} ${shownTag} element(s) inside left-out content (navigation, a form, a dialog and the like) were not used as the main content.`);
     if (visible.length >= 1) {
       const set = new Set(visible);
       const outer = visible.filter((el) => {
@@ -1041,9 +1043,9 @@ function pickRoot(doc: Document, selector: string | undefined, notes: string[], 
         return true;
       });
       if (outer.length > 1) {
-        issues.push({ code: 'EXTRACTION_MULTIPLE_ROOTS', severity: 'warning', message: `${outer.length} visible <${tag}> elements that do not contain one another were found; only the first in document order was compared. Use --selector to choose the content.` });
+        issues.push({ code: 'EXTRACTION_MULTIPLE_ROOTS', severity: 'warning', message: `${outer.length} visible ${shownTag} elements that do not contain one another were found; only the first in document order was compared. Use --selector to choose the content.` });
       } else if (visible.length > 1) {
-        notes.push(`${visible.length} <${tag}> elements found, nested inside the first; the first was used.`);
+        notes.push(`${visible.length} ${shownTag} elements found, nested inside the first; the first was used.`);
       }
       return { root: outer[0] as Element, strategy: tag, confidence: 'high' };
     }

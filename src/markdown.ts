@@ -10,7 +10,7 @@ import { BLOCK_TAGS, extractHtml, HtmlDepthError, MAX_NESTING_DEPTH, opensExclud
 import { Parser } from 'htmlparser2';
 import { blockStartPops, CONTAINER_PLACEHOLDER, EndTagParser, FOREIGN_NODES, FOREIGN_NS, FORMATTING_TAGS, isSpecialTag, liftsAcross, parseHtmlDocument, putsMarker, RAW_TEXT_TAGS, readsAsAnyOther, SCOPE_BOUNDARY_TAGS, scopeIgnoresEndTag, tableStartPops, type TreeOps } from './endtag.js';
 import { Element, Text, type ChildNode } from 'domhandler';
-import { bareUserinfoSpansOf, movedUserinfoSpansOf, excerpt, extractNumbers, insideHiddenUrlPart, insideUserinfoSpan, LinkTargetError, looseNormalize, markBaseMaskedLinks, MAX_LINK_TARGET_CHARS, normalizeCode, resolveHref, shownField, shownNormalize, strictNormalize, userinfoSpansOf, type UserinfoSpan } from './normalize.js';
+import { bareUserinfoSpansOf, decodeBasicReferences, displayJoin, movedUserinfoSpansOf, excerpt, extractNumbers, insideHiddenUrlPart, insideUserinfoSpan, keepAuthorityControls, LinkTargetError, looseNormalize, markBaseMaskedLinks, MAX_LINK_TARGET_CHARS, normalizeCode, resolveHref, shownField, shownNormalize, strictNormalize, userinfoSpansOf, type UserinfoSpan } from './normalize.js';
 
 export interface MarkdownExtractOptions {
   baseUrl?: string | null;
@@ -56,6 +56,8 @@ interface Ctx {
   userinfo?: UserinfoSpan[];
   bareUserinfo?: UserinfoSpan[];
   movedUserinfo?: UserinfoSpan[];
+  /** The user information of the source with the white space the display drops left in as tabs (isMaskedAutolink). */
+  keptUserinfo?: UserinfoSpan[];
   blocks: Block[];
   notes: string[];
   issues: ExtractionIssue[];
@@ -454,8 +456,39 @@ function isMaskedAutolink(ctx: Ctx, node: { position?: Nodes['position'] }): boo
     // e-mail address in ":secret@host.example/x".
     ctx.movedUserinfo ??= movedUserinfoSpansOf(ctx.source);
     if (insideUserinfoSpan(ctx.movedUserinfo, at)) return true;
+    // The indentation after a line break inside user information belongs to the break, as the display reads it (0.2.59, n54
+    // of the review of 2026-12-10): "https://user:", a line break, two spaces and "secret@host/p" hides the secret in the text,
+    // so the link GFM reads out of it is shown masked too.
+    if (ctx.source.includes('//')) {
+      ctx.keptUserinfo ??= userinfoSpansOf(keepAuthorityControls(ctx.source));
+      if (insideUserinfoSpan(ctx.keptUserinfo, at)) return true;
+    }
+    if (ctx.source.includes('&') && maskedAfterReferences(ctx.source, at)) return true;
   }
   return false;
+}
+
+/** Whether the position of a link lies in user information that the token around it hides once its character references
+ * are decoded: "https&colon;&sol;&sol;user&colon;secret@host/p" is that address as the reader sees it (0.2.59, n54). A
+ * token longer than the window is left as it is. */
+function maskedAfterReferences(source: string, at: number): boolean {
+  const WINDOW = 4096;
+  const isEdge = (c: string) => /\s/u.test(c);
+  let start = at;
+  while (start > 0 && at - start < WINDOW && !isEdge(source[start - 1]!)) start--;
+  let stop = at;
+  while (stop < source.length && stop - at < WINDOW && !isEdge(source[stop]!)) stop++;
+  const token = source.slice(start, stop);
+  if (!token.includes('&') || !token.includes('@')) return false;
+  const decoded = decodeBasicReferences(token);
+  if (decoded === token) return false;
+  const offset = decodeBasicReferences(source.slice(start, at)).length;
+  return (
+    insideUserinfoSpan(userinfoSpansOf(decoded), offset) ||
+    insideUserinfoSpan(bareUserinfoSpansOf(decoded), offset) ||
+    insideUserinfoSpan(movedUserinfoSpansOf(decoded), offset) ||
+    insideHiddenUrlPart(decoded, offset)
+  );
 }
 
 function push(ctx: Ctx, partial: Omit<Block, 'loose' | 'numbers' | 'location'>, node: Nodes, skipOuterAnchors = false): void {
@@ -611,7 +644,7 @@ function handle(ctx: Ctx, node: RootContent, listItem?: ListInfo, tight = false)
       // read as the Markdown definitions. Up to 0.2.12 a definition was dropped without a trace, so a footnote added
       // to the Markdown passed strict mode (found by an outside review 2026-09-26). It is now a warning with its text.
       readUnlessHidden(ctx, () => {
-        ctx.issues.push({ code: 'MARKDOWN_FOOTNOTE_NOT_COMPARED', severity: 'warning', message: `Footnote [^${node.identifier}] is not compared; its text, numbers and links were left out of the comparison.`, line: node.position?.start.line, excerpt: excerpt(footnoteText(node)) });
+        ctx.issues.push({ code: 'MARKDOWN_FOOTNOTE_NOT_COMPARED', severity: 'warning', message: `Footnote [^${node.identifier}] is not compared; its text, numbers and links were left out of the comparison.`, line: node.position?.start.line, excerpt: excerpt(displayJoin(footnoteParts(node))) });
       });
       return;
     case 'thematicBreak':
@@ -861,11 +894,12 @@ function boundsScope(stack: Wrapper[], i: number, listItem: boolean): boolean {
   return false;
 }
 
-/** Plain text of a footnote definition for the report excerpt. */
-function footnoteText(node: Nodes): string {
-  if ('value' in node && typeof (node as { value?: unknown }).value === 'string') return (node as { value: string }).value;
-  if ('children' in node) return (node as Parent).children.map((c) => footnoteText(c as Nodes)).join(' ');
-  return '';
+/** The text pieces of a footnote definition for the report excerpt, in order; displayJoin reads them. */
+function footnoteParts(node: Nodes, out: string[] = []): string[] {
+  if ('value' in node && typeof (node as { value?: unknown }).value === 'string') out.push((node as { value: string }).value);
+  else if ('children' in node) for (const c of (node as Parent).children) footnoteParts(c as Nodes, out);
+  else out.push('');
+  return out;
 }
 
 /** A raw HTML block in Markdown is parsed with the HTML extractor so its content takes part in the
@@ -909,8 +943,11 @@ function handleRawHtml(ctx: Ctx, value: string, line: number | undefined, listIt
   // Raw, not normalized (0.2.50, F40 of the outside review of 2026-12-05): the excerpt masks the text before its white
   // space collapses, and a password after a tab in a raw block showed whole when the text came here normalized.
   const heldPrefixEnd = relevant ? framed.length : 0;
-  const rawText = visibleText(fragment, dropStrayParts, heldPrefixEnd);
+  const rawParts = visibleParts(fragment, dropStrayParts, heldPrefixEnd);
+  const rawText = rawParts.join(' ');
   const textOnly = strictNormalize(rawText);
+  // The excerpt reads the parts joined the way that hides more user information (displayJoin).
+  const rawShown = displayJoin(rawParts);
   let parsed: Extraction | null = null;
   try {
     parsed = extractHtml(`<body>${fragment}</body>`, { selector: 'body', baseUrl: ctx.base, maxDepth: ctx.maxDepth + 1, fragment: true, dropStrayParts, heldPrefixEnd: relevant ? 6 + framed.length : 0 });
@@ -961,7 +998,7 @@ function handleRawHtml(ctx: Ctx, value: string, line: number | undefined, listIt
     }
     return resBlocks.length;
   };
-  const emitted = emitRawResult(parsed, rawText, textOnly, ctx.blocks, ctx.issues);
+  const emitted = emitRawResult(parsed, rawShown, textOnly, ctx.blocks, ctx.issues);
   if (emitted === 0 && parsed !== null && preHiders.length > 0) {
     // Item 4(A): hold a raw HTML block inside liftable hiding elements when an open container or special HTML wrapper sits strictly inside each hider.
     const postIds = new Set<number>();
@@ -1008,8 +1045,9 @@ function handleRawHtml(ctx: Ctx, value: string, line: number | undefined, listIt
         hiderSet.has(w) ? `<span${w.id !== undefined ? ` ${ID_MARK}="${w.id}"` : ''}>` : wrapperTag(w)
       ));
       const unhiddenFragment = unhiddenFramed + value;
-      const unhiddenRaw = visibleText(unhiddenFragment, dropStrayParts, unhiddenFramed.length);
-      const unhiddenText = strictNormalize(unhiddenRaw);
+      const unhiddenParts = visibleParts(unhiddenFragment, dropStrayParts, unhiddenFramed.length);
+      const unhiddenText = strictNormalize(unhiddenParts.join(' '));
+      const unhiddenRaw = displayJoin(unhiddenParts);
       let unhiddenParsed: Extraction | null = null;
       try {
         unhiddenParsed = extractHtml(`<body>${unhiddenFragment}</body>`, { selector: 'body', baseUrl: ctx.base, maxDepth: ctx.maxDepth + 1, fragment: true, dropStrayParts, heldPrefixEnd: 6 + unhiddenFramed.length });
@@ -1987,8 +2025,9 @@ function handleInlineHtmlBlock(ctx: Ctx, node: InlineHtmlNode, blockTag: string 
 }
 
 /** The text of an HTML fragment as a parser sees it, its text nodes joined with a space and not normalized: comments and
- * machinery elements excluded. */
-function visibleText(fragment: string, dropStrayParts: boolean, heldPrefixEnd = 0): string {
+ * machinery elements excluded. They are returned as the pieces they are, which the caller joins with a space (the text) or
+ * reads through displayJoin (the excerpt). */
+function visibleParts(fragment: string, dropStrayParts: boolean, heldPrefixEnd = 0): string[] {
   const parts: string[] = [];
   // The mode says where the nodes stand, read the way html.ts reads a table the page hides (0.2.52, T1 of Tek-958):
   // 'open' anywhere else; 'table' in the structure of a hidden table, row group or row, where a cell or caption is
@@ -2021,7 +2060,7 @@ function visibleText(fragment: string, dropStrayParts: boolean, heldPrefixEnd = 
     }
   };
   walk(parseHtmlDocument(fragment, heldPrefixEnd > 0 ? { withStartIndices: true } : {}, false, undefined, dropStrayParts).children);
-  return parts.join(' ');
+  return parts;
 }
 
 const YAML_LINE = /^(?:[A-Za-z0-9_.-]+\s*:(?:\s|$)|\s+\S|-\s|#)/;

@@ -208,7 +208,7 @@ function oneLineStderr(text: string): string {
 
 function positiveInt(name: string, raw: string | undefined, fallback: number, max = Number.MAX_SAFE_INTEGER): number {
   if (raw === undefined) return fallback;
-  // maskUrl masks the whole value in one piece before it reaches a CliError message, unlike the generic
+  // maskOption masks the whole value in one piece before it reaches a CliError message, unlike the generic
   // report redactor further down the pipeline (redactText), whose run-based URL detection splits at a raw
   // space inside the value and lets a fragment such as a password through unmasked (P-N3, found by an
   // outside review 2026-09-28); a CLI argument is attacker input the moment it is echoed back in an error,
@@ -299,7 +299,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
         // args.baseUrl is embedded directly, so it must be masked here rather than left to the generic
         // redactText pass over stderr/JSON: a raw space breaks that pass's run-based URL detection into
         // fragments too small to recognize as one URL, leaving user information such as a password visible
-        // (0.2.16, found by an outside review 2026-09-28). maskUrl handles the whole value correctly regardless.
+        // (0.2.16, found by an outside review 2026-09-28). maskOption handles the whole value correctly regardless.
         throw new CliError(`--base-url must be an absolute http(s) URL (got "${maskOption(args.baseUrl)}").`);
       }
     }
