@@ -2,6 +2,14 @@
 
 Each section is the change list of one release. The release workflow uses the section of the released version as the GitHub release notes and stops the release when that section is missing.
 
+## 0.2.61 (2026-12-10)
+
+Fixes from an outside security audit of 0.2.60, for the memory and the time that hidden or deeply nested raw HTML in Markdown takes. No finding code, pass or fail result, exit code, JSON field, displayed text or library function changed, apart from the error wording described below. A differential run compared 0.2.60 with 0.2.61 over 826 276 calls: every input the package's tests pass to the comparison and its text functions, 300 156 random Markdown documents with raw HTML, 1 536 masking cases and 160 000 random addresses. It found no other difference.
+
+- Memory. A Markdown block read under raw HTML elements that hide it kept a map with an entry for every such element, until an end tag could show the block again. A list of 8 000 items under 500 unclosed hidden spans, 37,6 KiB of Markdown, took about 1,2 GiB of heap, and 16 000 items ran out of a 2 GiB heap. Blocks read one after another under the same elements now share one entry. The same 8 000 items fit a 160 MiB heap, with 1 hidden span or 500.
+- Time. A raw HTML block nested 40 000 levels deep and closed again was parsed whole twice before the run ended in an error, and the time grew with the square of the depth: 430 KiB took 7 s. The block is now checked first, and the parse stops once the tree is deeper than the limit plus 4 096 levels, as the HTML side already does. The run still ends with an error and exit code 2. Its wording changed in two cases. A raw block nested more than about 5 180 levels deep is now reported with the depth where the parse stopped, followed by "the parse stopped at that depth", the wording the HTML side uses, where 0.2.60 gave the exact depth of an unclosed block. A closed block that 0.2.60 could not parse within the call stack, which with the default stack size of Node.js began at about 3 900 levels, is now reported with its depth up to about 5 180 levels.
+- The README example and the verify command name 0.2.61.
+
 ## 0.2.60 (2026-12-10)
 
 Dependency update. Apart from the version string in `src/version.ts`, the package's code is the same as in 0.2.59.

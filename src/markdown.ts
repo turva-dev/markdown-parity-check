@@ -87,9 +87,13 @@ interface Ctx {
   afeOff: Wrapper[];
   /** The blocks read while an element that a formatting element's end tag may still lift out from around a Markdown
    * container hid them, not yet released (0.2.55, readUnlessHidden), by the id of each element that hides them. */
-  heldBy: Map<number, Held[]>;
+  heldBy: Map<number, HeldGroup[]>;
   /** The held blocks whose hiding elements were all lifted out from around them, in the order they were held. */
   released: Held[];
+  /** How many times liftedHider has run: a held block joins the last group only when no lift came since (0.2.61). */
+  lifts: number;
+  /** The last group readUnlessHidden registered, which a later block under the same hiding elements joins (0.2.61). */
+  lastGroup: HeldGroup | null;
   /** The next id of a hiding raw element, and the next sequence number of a held block. */
   nextId: number;
   heldSeq: number;
@@ -104,14 +108,47 @@ interface Ctx {
  */
 interface Held {
   seq: number;
-  /** For each hiding element id not yet lifted out, the open containers and special HTML wrappers strictly inside it. */
-  remaining: Map<number, { containers: ContainerScope[]; specials: number[] }>;
+  /** For each hiding element id not yet lifted out, the open containers and special HTML wrappers strictly inside it
+   * (a block registerHeld keeps). */
+  remaining?: Map<number, { containers: ContainerScope[]; specials: number[] }>;
+  /** The same for a block readUnlessHidden keeps, with the ids and their places in its group (HeldGroup). */
+  hold?: HoldState;
   /** Where the block and its issues stood among the ones shown. */
   at: number;
   issuesAt: number;
   blocks: Block[];
   issues: ExtractionIssue[];
   notes: string[];
+}
+
+/**
+ * What a block readUnlessHidden held keeps of its own (0.2.61, finding F-3ff997e0eb of the security audit of 2026-12-10):
+ * the Markdown containers open when it was read, with their depths then, and how many of its hiding elements are still
+ * to be lifted out. Up to 0.2.60 every such block kept a map with an entry per hiding element and a list of the
+ * containers and special wrappers inside each, so a list of 8 000 items under 500 unclosed hidden spans, 37,6 KiB of
+ * Markdown, took 1,2 GiB of heap; what is the same for every block of a run sits in the group's HoldSig once.
+ */
+interface HoldState {
+  containers: ContainerScope[];
+  depths: number[];
+  left: number;
+}
+
+/** The ids of the hiding elements around a held block with the stack index of each (the place of the last hider of an
+ * id, as the map of 0.2.60 kept it), and the stack index and id of every special HTML wrapper. */
+interface HoldSig {
+  index: Map<number, number>;
+  specialAt: number[];
+  specialIds: number[];
+}
+
+/** The held blocks registered together under the same ids: the blocks readUnlessHidden read one after another under the
+ * same HoldSig with no lift between them, or one block registerHeld kept (sig null). */
+interface HeldGroup {
+  sig: HoldSig | null;
+  helds: Held[];
+  /** ctx.lifts when the group was registered. */
+  liftsAt: number;
 }
 
 interface Wrapper {
@@ -931,12 +968,35 @@ function handleRawHtml(ctx: Ctx, value: string, line: number | undefined, listIt
   // a raw heading or p start tag in a list item does not close one opened before the list, as a browser keeps it. It is
   // taken from the wrappers and containers as they stand in front of the block, before the block's own tags move them.
   const framed = relevant ? containerPrefix(ctx, prefix) : '';
+  const fragment = relevant ? framed + value : value;
+  const dropStrayParts = relevant || strays;
+  // The block is extracted first (0.2.61, findings F-a28fef60fc and X-969d7dd27d of the security audit of 2026-12-10).
+  // The extraction reads only what is fixed above, and its parse stops once the tree is deeper than the limit for good
+  // (html.ts, DEPTH_STOP_MARGIN), where the wrapper stack below and visibleParts parsed a block nested 40 000 levels
+  // whole, in time that grows with the square of the depth: 430 KiB took 7 s before the same RunError. A block the
+  // extraction rejects that way is rejected here, before both; any other outcome is kept and used in the old order.
+  let parsed: Extraction | null = null;
+  let parseError: Error | null = null;
+  try {
+    parsed = extractHtml(`<body>${fragment}</body>`, { selector: 'body', baseUrl: ctx.base, maxDepth: ctx.maxDepth + 1, fragment: true, dropStrayParts, heldPrefixEnd: relevant ? 6 + framed.length : 0 });
+  } catch (err) {
+    // A block nested past the caller's limit stops the comparison like the same nesting in the HTML page does
+    // (run.ts turns this into the RunError, exit 2). Any other parse failure still falls back to the warning.
+    // The wrapper body is one level the block does not have, so the limit passed above is one higher and the
+    // reported depth one lower: the block is held to the same limit, and reported in the same terms, as the
+    // same element tree on the HTML side.
+    if (err instanceof HtmlDepthError) parseError = new HtmlDepthError(err.depth - 1, ctx.maxDepth, err.atLeast);
+    // A link target over the limit stops the comparison, as it does on the HTML side.
+    else if (err instanceof LinkTargetError) parseError = err;
+    else parsed = null;
+  }
+  if (parseError instanceof HtmlDepthError && parseError.atLeast) throw parseError;
   const opened = openWrappers(prefix, value, ctx.containers, ctx.maxDepth + 8, () => ctx.nextId++, (id, innerC, innerS) => liftedHider(ctx, id, innerC, innerS));
   ctx.wrappers = opened.stack;
   ctx.afeOff = opened.reopen;
   if (ctx.wrappers.length > ctx.maxDepth) throw new HtmlDepthError(ctx.wrappers.length, ctx.maxDepth);
-  const fragment = relevant ? framed + value : value;
-  const dropStrayParts = relevant || strays;
+  // visibleParts parses the same fragment with no limit, so it runs only when the extraction above did not stop the run.
+  if (parseError !== null) throw parseError;
   // Text check for the fallback warning, taken from the parsed DOM rather than from regex stripping:
   // comments are not text, and script, style, template and noscript are page machinery on both sides,
   // so their content does not count as skipped text. Hidden elements are left out, as in the extraction.
@@ -948,20 +1008,6 @@ function handleRawHtml(ctx: Ctx, value: string, line: number | undefined, listIt
   const textOnly = strictNormalize(rawText);
   // The excerpt reads the parts joined the way that hides more user information (displayJoin).
   const rawShown = displayJoin(rawParts);
-  let parsed: Extraction | null = null;
-  try {
-    parsed = extractHtml(`<body>${fragment}</body>`, { selector: 'body', baseUrl: ctx.base, maxDepth: ctx.maxDepth + 1, fragment: true, dropStrayParts, heldPrefixEnd: relevant ? 6 + framed.length : 0 });
-  } catch (err) {
-    // A block nested past the caller's limit stops the comparison like the same nesting in the HTML page does
-    // (run.ts turns this into the RunError, exit 2). Any other parse failure still falls back to the warning.
-    // The wrapper body is one level the block does not have, so the limit passed above is one higher and the
-    // reported depth one lower: the block is held to the same limit, and reported in the same terms, as the
-    // same element tree on the HTML side.
-    if (err instanceof HtmlDepthError) throw new HtmlDepthError(err.depth - 1, ctx.maxDepth, err.atLeast);
-    // A link target over the limit stops the comparison, as it does on the HTML side.
-    if (err instanceof LinkTargetError) throw err;
-    parsed = null;
-  }
   const emitRawResult = (parsedRes: Extraction | null, rawUsed: string, textUsed: string, targetBlocks: Block[], targetIssues: ExtractionIssue[]): number => {
     const resBlocks = parsedRes?.blocks ?? [];
     if (resBlocks.length > 0) {
@@ -1134,21 +1180,31 @@ function readUnlessHidden(ctx: Ctx, read: () => void): void {
     return;
   }
   const openContainers = ctx.containers.filter((c) => !c.closed);
-  const remaining = new Map<number, { containers: ContainerScope[]; specials: number[] }>();
+  let deepest = -1;
+  for (const c of openContainers) if (c.depth > deepest) deepest = c.depth;
+  // Each wrapper's index is taken once, at its first place in the stack as indexOf found it, and the special wrappers
+  // once with theirs, instead of a scan of the stack for every hiding element (0.2.61).
+  const firstAt = new Map<Wrapper, number>();
+  const specialAt: number[] = [];
+  const specialIds: number[] = [];
+  ctx.wrappers.forEach((w, i) => {
+    if (!firstAt.has(w)) firstAt.set(w, i);
+    if (w.specialId !== undefined) {
+      specialAt.push(i);
+      specialIds.push(w.specialId);
+    }
+  });
+  const lastSpecial = specialAt.length > 0 ? specialAt[specialAt.length - 1]! : -1;
+  const index = new Map<number, number>();
   for (const w of hiders) {
     if (w.id === undefined || w.held === true) return;
-    const hIdx = ctx.wrappers.indexOf(w);
+    const hIdx = firstAt.get(w) ?? -1;
     if (hIdx < 0) return;
-    const cs = openContainers.filter((c) => c.depth > hIdx);
-    const sp: number[] = [];
-    for (let j = hIdx + 1; j < ctx.wrappers.length; j++) {
-      const sid = ctx.wrappers[j]!.specialId;
-      if (sid !== undefined) sp.push(sid);
-    }
-    if (cs.length === 0 && sp.length === 0) return;
-    remaining.set(w.id, { containers: cs, specials: sp });
+    // No open container and no special wrapper strictly inside it: nothing can lift it out from around the block.
+    if (deepest <= hIdx && lastSpecial <= hIdx) return;
+    index.set(w.id, hIdx);
   }
-  const held: Held = { seq: ctx.heldSeq++, remaining, at: ctx.blocks.length, issuesAt: ctx.issues.length, blocks: [], issues: [], notes: [] };
+  const held: Held = { seq: ctx.heldSeq++, hold: { containers: openContainers, depths: openContainers.map((c) => c.depth), left: index.size }, at: ctx.blocks.length, issuesAt: ctx.issues.length, blocks: [], issues: [], notes: [] };
   const shown = { blocks: ctx.blocks, issues: ctx.issues, notes: ctx.notes };
   ctx.blocks = held.blocks;
   ctx.issues = held.issues;
@@ -1161,26 +1217,70 @@ function readUnlessHidden(ctx: Ctx, read: () => void): void {
     ctx.notes = shown.notes;
   }
   if (held.blocks.length === 0 && held.issues.length === 0 && held.notes.length === 0) return;
-  for (const id of remaining.keys()) {
-    const list = ctx.heldBy.get(id);
-    if (list === undefined) ctx.heldBy.set(id, [held]);
-    else list.push(held);
+  const sig: HoldSig = { index, specialAt, specialIds };
+  // The same hiding elements at the same places, with the same special wrappers, as the last group, and no lift since it
+  // was registered: the block joins it instead of an entry of its own under every id (HeldGroup).
+  const last = ctx.lastGroup;
+  if (last !== null && last.liftsAt === ctx.lifts && last.sig !== null && sameSig(last.sig, sig)) {
+    last.helds.push(held);
+    return;
   }
+  const group: HeldGroup = { sig, helds: [held], liftsAt: ctx.lifts };
+  for (const id of index.keys()) {
+    const list = ctx.heldBy.get(id);
+    if (list === undefined) ctx.heldBy.set(id, [group]);
+    else list.push(group);
+  }
+  ctx.lastGroup = group;
+}
+
+/** Whether two signatures hold the same ids at the same stack indexes in the same order, and the same special wrappers. */
+function sameSig(a: HoldSig, b: HoldSig): boolean {
+  if (a.index.size !== b.index.size || a.specialAt.length !== b.specialAt.length) return false;
+  const bi = b.index.entries();
+  for (const [id, at] of a.index) {
+    const next = bi.next();
+    if (next.done === true || next.value[0] !== id || next.value[1] !== at) return false;
+  }
+  for (let i = 0; i < a.specialAt.length; i++) if (a.specialAt[i] !== b.specialAt[i] || a.specialIds[i] !== b.specialIds[i]) return false;
+  return true;
+}
+
+/** Whether lifting the element at stack index `hIdx` from around `innerContainers` and `innerSpecialIds` takes a block
+ * readUnlessHidden held out of it: an open container that began inside it, or a special wrapper inside it, matched. */
+function holdLiftsOut(hold: HoldState, sig: HoldSig, hIdx: number, innerContainers: Set<ContainerScope>, innerSpecialIds: Set<number>): boolean {
+  for (let i = 0; i < hold.containers.length; i++) {
+    const c = hold.containers[i]!;
+    if (hold.depths[i]! > hIdx && !c.closed && innerContainers.has(c)) return true;
+  }
+  for (let k = 0; k < sig.specialAt.length; k++) if (sig.specialAt[k]! > hIdx && innerSpecialIds.has(sig.specialIds[k]!)) return true;
+  return false;
 }
 
 /** The element `id` was lifted off the stack from around `innerContainers` and `innerSpecialIds`: the blocks held for it
  * come out of it when an unclosed container or a special HTML wrapper inside it matched the lift, and are shown once
- * no other element hides them. */
+ * no other element hides them. A block the lift does not match stays held: the id is no longer registered, so no later
+ * lift releases it. */
 function liftedHider(ctx: Ctx, id: number, innerContainers: Set<ContainerScope>, innerSpecialIds: Set<number>): void {
+  ctx.lifts++;
   const list = ctx.heldBy.get(id);
   if (list === undefined) return;
   ctx.heldBy.delete(id);
-  for (const held of list) {
-    const target = held.remaining.get(id);
-    if (target === undefined) continue;
-    if (!target.containers.some((c) => !c.closed && innerContainers.has(c)) && !target.specials.some((s) => innerSpecialIds.has(s))) continue;
-    held.remaining.delete(id);
-    if (held.remaining.size === 0) ctx.released.push(held);
+  for (const group of list) {
+    for (const held of group.helds) {
+      if (held.hold !== undefined) {
+        const hIdx = group.sig?.index.get(id);
+        if (hIdx === undefined || !holdLiftsOut(held.hold, group.sig!, hIdx, innerContainers, innerSpecialIds)) continue;
+        if (--held.hold.left === 0) ctx.released.push(held);
+        continue;
+      }
+      const remaining = held.remaining;
+      const target = remaining?.get(id);
+      if (remaining === undefined || target === undefined) continue;
+      if (!target.containers.some((c) => !c.closed && innerContainers.has(c)) && !target.specials.some((s) => innerSpecialIds.has(s))) continue;
+      remaining.delete(id);
+      if (remaining.size === 0) ctx.released.push(held);
+    }
   }
 }
 
@@ -1416,10 +1516,11 @@ function registerHeld(
   const held: Held = { seq: ctx.heldSeq++, remaining, at: ctx.blocks.length, issuesAt: ctx.issues.length, blocks: [], issues: [], notes: [] };
   fill(held.blocks, held.issues);
   if (held.blocks.length > 0 || held.issues.length > 0) {
+    const group: HeldGroup = { sig: null, helds: [held], liftsAt: ctx.lifts };
     for (const id of remaining.keys()) {
       const list = ctx.heldBy.get(id);
-      if (list === undefined) ctx.heldBy.set(id, [held]);
-      else list.push(held);
+      if (list === undefined) ctx.heldBy.set(id, [group]);
+      else list.push(group);
     }
   }
 }
@@ -2311,7 +2412,7 @@ export function extractMarkdown(source: string, options: MarkdownExtractOptions 
   const maxDepth = options.maxDepth ?? MAX_NESTING_DEPTH;
   const depth = treeDepth(tree);
   if (depth > maxDepth) throw new MarkdownExtractError(`Markdown nesting depth ${depth} exceeds the limit of ${maxDepth} levels; the comparison was not run.`);
-  const ctx: Ctx = { base: options.baseUrl ?? null, source: fm.text, blocks: [], notes: [], issues: [], definitions: collectDefinitions(tree), listDepth: 0, maxDepth, wrappers: [], wrapperWork: 0, containers: [], afeOff: [], heldBy: new Map(), released: [], nextId: 1, heldSeq: 0 };
+  const ctx: Ctx = { base: options.baseUrl ?? null, source: fm.text, blocks: [], notes: [], issues: [], definitions: collectDefinitions(tree), listDepth: 0, maxDepth, wrappers: [], wrapperWork: 0, containers: [], afeOff: [], heldBy: new Map(), released: [], lifts: 0, lastGroup: null, nextId: 1, heldSeq: 0 };
   // The body goes to excerpt as it is (0.2.50, F5 of the outside review of 2026-12-05): collapsing its white space first
   // turned a tab or a line break after the colon of "https://user:<tab>secret@host/p" into a plain space, which the
   // masking reads as prose. excerpt collapses the white space after it has masked the raw text.
