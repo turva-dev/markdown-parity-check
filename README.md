@@ -76,10 +76,10 @@ A value outside these ranges, or one that is not a plain run of digits, stops th
 
 ### Example output
 
-This is the text report for the matching fixture pair in this repository, run with version 0.2.59 on 2026-12-10 with the command in the Development section. The list of limitations at the end of the text report is omitted:
+This is the text report for the matching fixture pair in this repository, run with version 0.2.60 on 2026-12-10 with the command in the Development section. The list of limitations at the end of the text report is omitted:
 
 ```text
-markdown-parity-check 0.2.59 (offline mode)
+markdown-parity-check 0.2.60 (offline mode)
 Result: PASS (0 error(s), 0 warning(s), 1 info)
 
 HTML:     test/fixtures/same/page.html (file, 1,017 bytes, base https://example.com/page)
@@ -294,12 +294,12 @@ After CI passes on the main branch, `.github/workflows/release.yml` packs the ta
 GitHub Actions publishes every version from 0.1.2 on with npm trusted publishing, and each one carries a provenance attestation. To check one, install it in an empty directory and ask npm to verify the signatures, with the version you want to check:
 
 ```sh
-mkdir verify-mpc && cd verify-mpc && npm init -y && npm install markdown-parity-check@0.2.59 --ignore-scripts && npm audit signatures
+mkdir verify-mpc && cd verify-mpc && npm init -y && npm install markdown-parity-check@0.2.60 --ignore-scripts && npm audit signatures
 ```
 
 `npm audit signatures` checks the registry signature and the provenance attestation of each installed package that has one. The attestation of this package names three things to compare with what you expect: the repository, the workflow file `.github/workflows/release.yml` and the commit that produced the tarball. The npm version page shows them under Provenance. GitHub Actions built versions up to and including 0.2.43 in `github.com/erekola/markdown-parity-check`, before the repository moved to the turva-dev organization on 2026-11-25, and every later release in `github.com/turva-dev/markdown-parity-check`.
 
-Tag `v0.2.59` must point at that same commit, and `gh api repos/turva-dev/markdown-parity-check/commits/v0.2.59 --jq .sha` prints it. A mismatch is a reason not to use that version. Provenance proves which workflow built a release and from which commit. It does not prove that the code is safe, so reading the source and the dependencies stays your job.
+Tag `v0.2.60` must point at that same commit, and `gh api repos/turva-dev/markdown-parity-check/commits/v0.2.60 --jq .sha` prints it. A mismatch is a reason not to use that version. Provenance proves which workflow built a release and from which commit. It does not prove that the code is safe, so reading the source and the dependencies stays your job.
 
 ## Security
 

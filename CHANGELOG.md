@@ -2,6 +2,13 @@
 
 Each section is the change list of one release. The release workflow uses the section of the released version as the GitHub release notes and stops the release when that section is missing.
 
+## 0.2.60 (2026-12-10)
+
+Dependency update. Apart from the version string in `src/version.ts`, the package's code is the same as in 0.2.59.
+
+- The lockfile now resolves css-what 8.1.0 instead of 8.0.0. Version 8.1.0 fixes the three moderate advisories GitHub reported for 8.0.0. Two of them overflow the call stack on deeply nested selectors, one while parsing and one while serializing. The third covers raw CSS structural delimiters that the parser accepted and wrote back out. css-select 7.0.0 declares css-what ^8.0.0 as its dependency, and that range already included 8.1.0, so a fresh install of 0.2.59 could resolve it too. The lockfile does not ship in the npm tarball.
+- The README example and the verify command name 0.2.60.
+
 ## 0.2.59 (2026-12-10)
 
 Masking fixes for report text, a wider exported `maskUrl`, and documentation corrections from an outside documentation review. The comparison is unchanged: the comparison keys are the same, and every input in the new tests gives the same findings and the same result as in 0.2.58. Only what a report shows changes.
