@@ -549,8 +549,10 @@ export class EndTagParser extends Parser {
       this.startIndex = endIndex + 1;
       return;
     }
-    if (name === 'body' || name === 'html') {
-      // A browser closes nothing for these: what follows is read in body with the same elements open.
+    if ((name === 'body' || name === 'html') && !this.foreignNamedOpen(name)) {
+      // A browser closes nothing for these: what follows is read in body with the same elements open. Not when an
+      // element of that name stands in svg or math above the nearest HTML element ("<math><html hidden>x</html>y"): there
+      // the end tag closes it like any other foreign one (0.2.62).
       this.ignoreEnd(endIndex);
       return;
     }
@@ -1589,6 +1591,16 @@ export class EndTagParser extends Parser {
       }
       if (pops <= before) return before > 0 ? before : null;
     }
+  }
+
+  /** Whether an open element named `name` stands in svg or math with no HTML element between it and the current node. */
+  private foreignNamedOpen(name: string): boolean {
+    if (this.foreignRoots === 0) return false;
+    const self = this as unknown as Internals;
+    for (let i = 0; i < this.opens.length && this.foreignAt(i) !== 0; i++) {
+      if (self.stack[i] === name) return true;
+    }
+    return false;
   }
 
   private impliedEndPopsFast(name: string): number | null {

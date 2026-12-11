@@ -86,10 +86,17 @@ export const DEFAULT_LIMITS: Readonly<AlignmentLimits> = Object.freeze({
   maxSimilarityWork: Number.POSITIVE_INFINITY,
 });
 
+const KNOWN_LIMIT_KEYS: ReadonlySet<string> = new Set([...Object.keys(DEFAULT_LIMITS), 'maxNestingDepth']);
+
 /** Fills in the defaults for any limit the caller did not set, and validates every one. Exported so
  * compare.ts can resolve the same limits once and thread maxSimilarityWork into its own link-pairing budget
  * (0.2.16). */
 export function resolveLimits(limits: Partial<AlignmentLimits> | undefined): AlignmentLimits {
+  // A key that is no limit is refused (0.2.62): a misspelled maxSimilarityWork would otherwise be stored, never read, and
+  // leave the similarity search unbounded. maxNestingDepth is read by run.ts and passes through here with the others.
+  for (const k of Object.keys(limits ?? {})) {
+    if (!KNOWN_LIMIT_KEYS.has(k)) throw new TypeError(`Unknown limit ${JSON.stringify(k)}; the limits are ${[...KNOWN_LIMIT_KEYS].join(', ')}.`);
+  }
   // A member that is present and undefined takes the default, as an omitted one does (0.2.45, R22.1): spreading it
   // would have replaced the default by undefined.
   const out: AlignmentLimits = { ...DEFAULT_LIMITS };

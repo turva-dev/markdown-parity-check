@@ -76,10 +76,10 @@ A value outside these ranges, or one that is not a plain run of digits, stops th
 
 ### Example output
 
-This is the text report for the matching fixture pair in this repository, run with version 0.2.61 on 2026-12-10 with the command in the Development section. The list of limitations at the end of the text report is omitted:
+This is the text report for the matching fixture pair in this repository, run with version 0.2.62 on 2026-12-11 with the command in the Development section. The list of limitations at the end of the text report is omitted:
 
 ```text
-markdown-parity-check 0.2.61 (offline mode)
+markdown-parity-check 0.2.62 (offline mode)
 Result: PASS (0 error(s), 0 warning(s), 1 info)
 
 HTML:     test/fixtures/same/page.html (file, 1,017 bytes, base https://example.com/page)
@@ -208,7 +208,7 @@ Some limits are not in the table:
 - When elements are nested more than 1024 levels deep, the extraction stops with exit code 2. This holds in the HTML page, in a raw HTML block written inside the Markdown, across raw elements left open between Markdown blocks, in the Markdown's own structure and for elements such as `div` that a Markdown paragraph opens and cannot close. Elements that a paragraph can close, such as `span`, do not stop it. With the default limit, a paragraph that leaves up to 1039 of them open is read as in a browser, and from 1040 on the text of the hidden or left-out ones is compared as visible, with a warning for each. A paragraph in a tight list, one with no blank line between its items or between the blocks of any item, is the exception: there 1024 such elements are read and 1025 stop the extraction. The depth is counted from the document root, so in an HTML page the `html` and `body` elements are two of the 1024 levels.
 - Raw elements left open between Markdown blocks are written in front of every later raw HTML block and every later paragraph or heading that holds inline HTML. When that adds up to more than 2 097 152 characters in one document, the extraction stops with exit code 2, also when the nesting is below 1024 levels, and the error names this limit.
 - The matching stops the same way when more than 1 000 000 similar block pairs would have to be considered. The library `limits` default to the same two values for block pairs and similar block pairs. `maxSimilarityWork` has no default bound.
-- The hosted page uses lower nesting and matching limits: 512 levels and 50 000 similar block pairs.
+- The hosted page uses lower nesting and matching limits: 512 levels, 50 000 similar block pairs and 2 000 000 token comparisons in the similarity search.
 
 ## Use from Node and TypeScript
 
@@ -241,7 +241,7 @@ console.log(renderJson(report));
 
 The options type is `RunOptions`. It takes `selector`, `frontMatter`, `strict`, `mode` and `htmlProfile`, which is `generic` or `starlight`, as [docs/starlight.md](https://github.com/turva-dev/markdown-parity-check/blob/main/docs/starlight.md) describes. The report records `mode` as `url` or `offline`, and it does not switch any check on or off. When the Markdown source has `kind: 'url'` in its `meta`, the delivery check runs first and reads the HTTP `status` and `contentType` from that `meta`.
 
-A host with a smaller CPU or memory budget can pass lower `limits`, typed as `RunLimits`: `maxAlignmentPairs`, `maxSimilarityCandidates`, `maxSimilarityWork` and `maxNestingDepth`. The nesting limit also applies to raw HTML blocks inside the Markdown. A limit that is zero, negative or NaN throws a `TypeError` when the step that uses it starts, which is before the extraction for `maxNestingDepth` and the block comparison for the other three, and a valid limit that is exceeded is a `RunError` whose message names the limit. The command line reports it with exit code 2.
+A host with a smaller CPU or memory budget can pass lower `limits`, typed as `RunLimits`: `maxAlignmentPairs`, `maxSimilarityCandidates`, `maxSimilarityWork` and `maxNestingDepth`. The nesting limit also applies to raw HTML blocks inside the Markdown. A key that is none of these four throws a `TypeError` that names it when the block comparison starts, so a misspelled `maxSimilarityWork` cannot leave the search unbounded. A limit that is zero, negative or NaN throws a `TypeError` when the step that uses it starts, which is before the extraction for `maxNestingDepth` and the block comparison for the other three, and a valid limit that is exceeded is a `RunError` whose message names the limit. The command line reports it with exit code 2.
 
 Set `maxSimilarityWork` when the library compares untrusted documents. With the default limits one worst case at the full 4 000 000 block pairs, 100 HTML blocks of 870 distinct words against 40 000 Markdown blocks of one word each, took tens of seconds in hand timings on development machines. In the same case, a value of 2 000 000 made the pairing step stop, and the whole call, parsing included, took about a second.
 
@@ -294,12 +294,12 @@ After CI passes on the main branch, `.github/workflows/release.yml` packs the ta
 GitHub Actions publishes every version from 0.1.2 on with npm trusted publishing, and each one carries a provenance attestation. To check one, install it in an empty directory and ask npm to verify the signatures, with the version you want to check:
 
 ```sh
-mkdir verify-mpc && cd verify-mpc && npm init -y && npm install markdown-parity-check@0.2.61 --ignore-scripts && npm audit signatures
+mkdir verify-mpc && cd verify-mpc && npm init -y && npm install markdown-parity-check@0.2.62 --ignore-scripts && npm audit signatures
 ```
 
 `npm audit signatures` checks the registry signature and the provenance attestation of each installed package that has one. The attestation of this package names three things to compare with what you expect: the repository, the workflow file `.github/workflows/release.yml` and the commit that produced the tarball. The npm version page shows them under Provenance. GitHub Actions built versions up to and including 0.2.43 in `github.com/erekola/markdown-parity-check`, before the repository moved to the turva-dev organization on 2026-11-25, and every later release in `github.com/turva-dev/markdown-parity-check`.
 
-Tag `v0.2.61` must point at that same commit, and `gh api repos/turva-dev/markdown-parity-check/commits/v0.2.61 --jq .sha` prints it. A mismatch is a reason not to use that version. Provenance proves which workflow built a release and from which commit. It does not prove that the code is safe, so reading the source and the dependencies stays your job.
+Tag `v0.2.62` must point at that same commit, and `gh api repos/turva-dev/markdown-parity-check/commits/v0.2.62 --jq .sha` prints it. A mismatch is a reason not to use that version. Provenance proves which workflow built a release and from which commit. It does not prove that the code is safe, so reading the source and the dependencies stays your job.
 
 ## Security
 

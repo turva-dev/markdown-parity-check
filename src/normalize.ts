@@ -1803,21 +1803,24 @@ export type HrefRelation = 'same' | 'different' | 'uncertain';
  * <base href> and the other has no base: /a and /b differ under every base, so a <base href> on the page must not turn
  * that provable difference into a warning. It answers true only when it is sure, and false whenever some base could make
  * the reference equal to the URL, so false is the safe answer:
- * - only an http or https URL is considered (a base that gives one is itself http or https);
+ * - an http or https URL is compared by its parts below; a URL of any other scheme (mailto:, tel:, javascript:, ftp:)
+ *   that is written absolute on its side is ruled out for every relative reference, because the base of a page is an
+ *   http or https address and a relative reference keeps the scheme of its base (0.2.62, X-09cebc5bd0). A URL that the
+ *   page's own <base href> gave another scheme (viaBase) is compared by its parts like an http one, so the same relative
+ *   form written on both sides stays unproven, as the README says for a declared <base href>;
  * - a root-relative reference (/p?q#f) fixes the path, query and fragment whatever the base is;
  * - a path-relative reference without "." or ".." segments (guide/a?q#f) fixes the end of the path, the query and the
  *   fragment, and the base supplies only the directory in front;
  * - a reference with an empty path (?q, #f) keeps the base path, so only the parts it writes constrain the URL;
  * - a network-path reference (//host/p), a dot segment, an empty reference or one the parser refuses: not ruled out.
  */
-export function relativeHrefExcludes(rawHref: string, resolved: string): boolean {
+export function relativeHrefExcludes(rawHref: string, resolved: string, viaBase = false): boolean {
   let u: URL;
   try {
     u = new URL(resolved);
   } catch {
     return false;
   }
-  if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
   const x = urlParserInput(rawHref);
   if (x === '') return false;
   // The path part reads a backslash as a slash for an http or https base; a query or a fragment does not.
@@ -1831,6 +1834,8 @@ export function relativeHrefExcludes(rawHref: string, resolved: string): boolean
   } catch {
     return false;
   }
+  // Any other scheme: ruled out for a reference that is relative, that is, takes the scheme and host of the base given.
+  if (!viaBase && u.protocol !== 'http:' && u.protocol !== 'https:') return n.protocol === 'https:' && n.host === 'h.invalid';
   if (path === '') {
     if (x.startsWith('#')) return u.hash !== n.hash;
     return u.search !== n.search || u.hash !== n.hash;

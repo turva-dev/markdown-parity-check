@@ -264,10 +264,13 @@ function compareLinks(out: Finding[], h: Block, m: Block, bothBases: boolean, ma
       const diff = hrefDifference(hl.rawHref, ml.rawHref);
       out.push({ code: 'LINK_TARGET_CHANGED', severity: 'error', direction: 'both', message: `Link "${text}" points to a different relative target (${diff} differs).`, html: side(h), markdown: side(m), before: linkHref(hl, hl.rawHref), after: linkHref(ml, ml.rawHref) });
     } else if (declaredBaseExcludes(hl, ml) || declaredBaseExcludes(ml, hl)) {
-      // One side was resolved only through the page's own <base href> and the other has no base: no base at all can make
-      // the other's relative form equal to it, so the difference is certain and a declared base must not soften it
-      // (0.2.51, F16 of the outside review of 2026-12-05; README, "A pair that differs under every base").
-      out.push({ code: 'LINK_TARGET_CHANGED', severity: 'error', direction: 'both', message: `Link "${text}" points to a different target: one side is resolved through the <base href> the page declares, and no base URL can make the other relative form equal to it.`, html: side(h), markdown: side(m), before: linkHref(hl, hl.resolved ?? hl.rawHref), after: linkHref(ml, ml.resolved ?? ml.rawHref) });
+      // One side was resolved without a base the other has: through the page's own <base href>, or because it is an
+      // absolute address, a mailto: or a tel: target. No base at all can make the other's relative form equal to it, so
+      // the difference is certain and neither a declared base nor an absolute form may soften it (0.2.51, F16 of the
+      // outside review of 2026-12-05; 0.2.62, F-48e0b4b475 and X-09cebc5bd0 of the review of 2026-12-10; README, "A pair
+      // that differs under every base").
+      const through = hl.viaDeclaredBase === true || ml.viaDeclaredBase === true ? 'one side is resolved through the <base href> the page declares' : 'one side is an absolute address';
+      out.push({ code: 'LINK_TARGET_CHANGED', severity: 'error', direction: 'both', message: `Link "${text}" points to a different target: ${through}, and no base URL can make the other relative form equal to it.`, html: side(h), markdown: side(m), before: linkHref(hl, hl.resolved ?? hl.rawHref), after: linkHref(ml, ml.resolved ?? ml.rawHref) });
     } else if (hl.viaDeclaredBase === true && trimHref(hl.rawHref) === trimHref(ml.rawHref)) {
       out.push({ code: 'LINK_UNVERIFIED', severity: 'warning', direction: 'both', message: `Link "${text}" is written the same on both sides, but the HTML declares a <base href> and no base URL is known for the Markdown, so the two relative targets cannot be confirmed to point to the same place. Give --base-url to compare them.`, html: side(h), markdown: side(m), before: linkHref(hl, hl.rawHref), after: linkHref(ml, ml.rawHref) });
     } else {
@@ -280,9 +283,11 @@ function compareLinks(out: Finding[], h: Block, m: Block, bothBases: boolean, ma
   }
 }
 
-/** a was resolved only through the page's own <base href>, b was not resolved, and no base can make b equal a. */
+/** a was resolved without a base (through the page's own <base href>, or because it is absolute), b was not resolved, and
+ * no base can make b equal a. Up to 0.2.61 only a resolved through a declared base counted, so /download against an
+ * absolute address or a mailto: stayed a warning. */
 function declaredBaseExcludes(a: Link, b: Link): boolean {
-  return a.viaDeclaredBase === true && a.resolved !== null && b.resolved === null && relativeHrefExcludes(b.rawHref, a.resolved);
+  return a.resolved !== null && b.resolved === null && relativeHrefExcludes(b.rawHref, a.resolved, a.viaDeclaredBase === true);
 }
 
 function sameTarget(a: Link, b: Link): boolean {

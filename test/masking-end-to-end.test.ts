@@ -124,13 +124,14 @@ describe('ordinary content is not hidden by the masking', () => {
   }
 
   it('an anchor of a bare host with a path is shown', () => {
-    showsBoth((v) => `See example.com/docs/guide#step-${v} for the details.`, '3', '4');
-    showsBoth((v) => `See github.com/org/repo/blob/main/src/a.ts#L${v} for it.`, '10', '20');
-    showsBoth((v) => `See github.com/org/repo/blob/main/src/a.ts#L${v}-L40.`, '10', '20');
-    showsBoth((v) => `Run curl example.com/api/items#row-${v} now.`, '1', '2');
-    showsBoth((v) => `Hit 127.0.0.1/health#${v} for liveness.`, '1', '2');
-    showsBoth((v) => `Edit README.md/CHANGELOG.md#entry-${v} now.`, '1', '2');
-    showsBoth((v) => `See example.com/docs/guide#section-${v}ab for the details.`, 'x', 'y');
+    // The values are distinctive tokens, so out.includes can only be true when the value itself is shown.
+    showsBoth((v) => `See example.com/docs/guide#step-${v} for the details.`, 'ZQK31', 'ZQK47');
+    showsBoth((v) => `See github.com/org/repo/blob/main/src/a.ts#L${v} for it.`, '8317', '8429');
+    showsBoth((v) => `See github.com/org/repo/blob/main/src/a.ts#L${v}-L40.`, '8317', '8429');
+    showsBoth((v) => `Run curl example.com/api/items#row-${v} now.`, 'ZQK31', 'ZQK47');
+    showsBoth((v) => `Hit 127.0.0.1/health#${v} for liveness.`, '8317', '8429');
+    showsBoth((v) => `Edit README.md/CHANGELOG.md#entry-${v} now.`, 'ZQK31', 'ZQK47');
+    showsBoth((v) => `See example.com/docs/guide#section-${v}ab for the details.`, 'zqk', 'wvj');
   });
 
   it('a bare host with a path and a fragment or a query that holds a value is still masked (control)', () => {
@@ -141,7 +142,7 @@ describe('ordinary content is not hidden by the masking', () => {
   });
 
   it('a query without a value on a bare host is shown as it is', () => {
-    showsBoth((v) => `Open example.com/status?debug${v} now.`, 'on', 'off');
+    showsBoth((v) => `Open example.com/status?debug${v} now.`, 'ZQK31', 'ZQK47');
   });
 
   it('an address with a port and an e-mail address in the same sentence keep both', () => {
@@ -153,8 +154,8 @@ describe('ordinary content is not hidden by the masking', () => {
       assert.ok(out.includes('sales@example.org'), 'the second address is hidden');
       assert.match(out, /https:\/\/api\.example\.com:8443/, 'the address with its port is hidden');
     }
-    showsBoth((v) => `Open http://localhost:3000 then email ${v}@example.org.`, 'dev', 'ops');
-    showsBoth((v) => `https://example.com:443 uses TLS, ask ${v}@example.org about it.`, 'me', 'you');
+    showsBoth((v) => `Open http://localhost:3000 then email ${v}@example.org.`, 'zqk31', 'wvj47');
+    showsBoth((v) => `https://example.com:443 uses TLS, ask ${v}@example.org about it.`, 'zqk32', 'wvj48');
   });
 
   it('white space after a port, of any kind, does not end up in the user information', () => {

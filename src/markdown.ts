@@ -1852,7 +1852,10 @@ function runInlineHtmlPass(
         countWrapper(w, 1);
         if (tracking && !aborted && depthErr === null && stack.length > ctx.maxDepth + INLINE_SPAN_FALLBACK_MARGIN) {
           const bIdx = blockWrapper !== null ? stack.indexOf(blockWrapper) : -1;
-          let closable = blockTag !== null && bIdx >= 0 && bIdx <= ctx.maxDepth;
+          // Not with an element that hides standing open in front of the paragraph (0.2.62): the fallback reads the
+          // paragraph without its tags, so a "</div>" in it would never close that element and the text after it would
+          // stay hidden without a finding. That nesting is rejected like the same tree on the HTML side.
+          let closable = blockTag !== null && bIdx >= 0 && bIdx <= ctx.maxDepth && !preWrappers.some((pw) => pw.covers || pw.held === true);
           if (closable) {
             for (let j = bIdx + 1; j < stack.length; j++) {
               const sw = stack[j]!;

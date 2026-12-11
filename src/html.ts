@@ -1104,29 +1104,6 @@ function baseIsInert(base: Element): boolean {
   return false;
 }
 
-/**
- * Every </body ...> and </html ...> end tag of a fragment overwritten with spaces, the line breaks inside it kept, so
- * no offset and no line moves. A browser ignores both in body mode and reads what follows inside the elements still
- * open (<div hidden>x</body>y stays hidden), while htmlparser2 closes every open element at </body>. Linear: each match
- * is cut at the next ">" and the search goes on after it. Such text inside an attribute value or a comment is blanked
- * too; that is acceptable, because a comment is not content and an attribute value that holds it differs from the
- * page's own value, which shows as a finding and never as a silent pass.
- */
-function blankStrayEnds(source: string): string {
-  if (!source.includes('</')) return source;
-  const re = /<\/(?:body|html)(?=[\s/>])/gi;
-  let out = '';
-  let copied = 0;
-  for (let m = re.exec(source); m; m = re.exec(source)) {
-    const gt = source.indexOf('>', m.index);
-    if (gt < 0) break;
-    out += source.slice(copied, m.index) + source.slice(m.index, gt + 1).replace(/[^\r\n]/g, ' ');
-    copied = gt + 1;
-    re.lastIndex = copied;
-  }
-  return copied === 0 ? source : out + source.slice(copied);
-}
-
 export function extractHtml(source: string, options: HtmlExtractOptions = {}): Extraction {
   const profile = options.profile ?? 'generic';
   if (profile !== 'generic' && profile !== 'starlight') throw new HtmlExtractError('Unknown HTML profile.');
@@ -1138,7 +1115,15 @@ export function extractHtml(source: string, options: HtmlExtractOptions = {}): E
   // that depth; one nested less deep is read whole and reported exactly.
   let doc: Document;
   try {
-    doc = parseHtmlDocument(options.fragment ? blankStrayEnds(source) : source, { withStartIndices: true, withEndIndices: true, decodeEntities: true }, options.fragment !== true, maxDepth + 8, options.fragment !== true || options.dropStrayParts === true, maxDepth + DEPTH_STOP_MARGIN, maxDepth);
+    // A stray </body> or </html> needs no pre-pass: the parser ignores it as a browser does in body mode (EndTagParser),
+    // wherever it stands. Up to 0.2.61 a regex blanked each of them to the next ">" in the raw text first, which cut a
+    // comment or an attribute value that held "</body" and swallowed what followed (0.2.62). The synthetic wrapper's own
+    // closing tag is still blanked, as it was: its spaces are a text node that makes the parser reopen a formatting
+    // element left open, and dropping them would change what a raw block that ends inside "<a>" reads as, which this
+    // fix does not set out to do.
+    const wrapperEnd = '</body>';
+    const parsedSource = options.fragment === true && source.endsWith(wrapperEnd) ? source.slice(0, -wrapperEnd.length) + ' '.repeat(wrapperEnd.length) : source;
+    doc = parseHtmlDocument(parsedSource, { withStartIndices: true, withEndIndices: true, decodeEntities: true }, options.fragment !== true, maxDepth + 8, options.fragment !== true || options.dropStrayParts === true, maxDepth + DEPTH_STOP_MARGIN, maxDepth);
   } catch (err) {
     if (err instanceof ParseDepthStop) throw new HtmlDepthError(err.depth, maxDepth, true);
     throw err;
