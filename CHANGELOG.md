@@ -2,6 +2,23 @@
 
 Each section is the change list of one release. The release workflow uses the section of the released version as the GitHub release notes and stops the release when that section is missing.
 
+## 0.2.63 (2026-12-13)
+
+Documentation only. No comparison result, finding code or exit code changed from 0.2.62. These README sentences now say what the code does:
+
+- The sign rule for currency names the three symbols it covers. A plus or minus sign in front of a euro, dollar or pound sign is part of the number. In front of any other currency symbol or code the sign is compared as text, as before: an added or dropped minus sign gives a warning, and an added or dropped plus sign is an error.
+- An invisible variation selector or a zero width joiner alone gives a warning.
+- A paragraph that follows a hidden element left open, such as `<div hidden>`, has no fallback for open inline elements. The README named the tight list as the only exception, and the 0.2.62 entry below describes the behaviour.
+- `limits` is typed as `Partial<RunLimits>`, so one key is enough.
+- A block that moved and changed only in the sign of a number gets both the number finding and the order finding.
+- `maxSimilarityWork` is counted separately for the block pairing and for the links of each matched block pair.
+- The report object that `run` returned is the one to render, because the masking is tracked on the findings of that object.
+- `run` does not read the HTTP status of the HTML source. The command checks it.
+- `--max-bytes` limits responses in URL mode and not local files.
+- The error report of a command line with `--markdown-url` and no `--url` records `offline`, and its `strict` follows `--strict`.
+- The target of a link in a table cell is still compared.
+- The README example and the verify command name 0.2.63.
+
 ## 0.2.62 (2026-12-11)
 
 Fixes from an outside security audit of 0.2.60 for three kinds of difference that a comparison let through, a check of the `limits` object, and documentation. Three results change, and each moves a comparison from a pass or a warning to a failure: the exit code of the first is 0 and becomes 1, that of the second becomes 2, and that of the third becomes 1 without `--strict`. With `--strict` the warning already failed. No finding code, JSON field or comparison key changes.
