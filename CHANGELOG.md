@@ -2,6 +2,15 @@
 
 Each section is the change list of one release. The release workflow uses the section of the released version as the GitHub release notes and stops the release when that section is missing.
 
+## 0.2.65 (2026-12-15)
+
+This release makes two behaviour changes from the outside audit of 2026-12-15, findings M8 and M9. The maintainer decided both. The set of inputs that pass has changed: some pairs that exited 0 before now give an error or a warning.
+
+- A Markdown paragraph that leaves open at least as many closable inline elements as the nesting depth limit plus 16 is read without its inline tags. With the default limit that starts at 1040 open elements. Up to 0.2.64 that read gave no finding when nothing hidden or left out was among the elements, so plain `<span>` elements followed by an open `<div>` passed with exit code 0, also with `--strict`. Now the paragraph gets one `MARKDOWN_INLINE_HTML_UNSUPPORTED` warning that says it was read without its inline tags. It is a warning, like the other findings of the same fallback are, so the exit code stays 0 by default and is 1 with `--strict`. A paragraph that already produced warnings in the fallback, or a hidden tail that fails, is unchanged.
+- Without `--base-url` and without a declared `<base href>`, a network-path reference such as `//evil.example/phish` names its host. Against an absolute http or https address it is now the error `LINK_TARGET_CHANGED` when the host or port differs, or when the path, query or fragment differs. The same host, port, path, query and fragment in both forms stays the warning `LINK_UNVERIFIED`. An empty reference or a network-path reference against a link with any scheme other than http or https, such as `javascript:`, `mailto:` or `data:`, is now `LINK_TARGET_CHANGED` too, because the base of a page is an http or https address. Up to 0.2.64 all of these were warnings with exit code 0. A relative path without a host and the pairs resolved through a declared `<base href>` are unchanged.
+- Selector parsing is unchanged.
+- The README example and the verify command name 0.2.65.
+
 ## 0.2.64 (2026-12-15)
 
 Documentation and package metadata only. No comparison result, finding code or exit code changed from 0.2.63.

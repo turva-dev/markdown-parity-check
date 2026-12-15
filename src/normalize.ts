@@ -1812,7 +1812,11 @@ export type HrefRelation = 'same' | 'different' | 'uncertain';
  * - a path-relative reference without "." or ".." segments (guide/a?q#f) fixes the end of the path, the query and the
  *   fragment, and the base supplies only the directory in front;
  * - a reference with an empty path (?q, #f) keeps the base path, so only the parts it writes constrain the URL;
- * - a network-path reference (//host/p), a dot segment, an empty reference or one the parser refuses: not ruled out.
+ * - a network-path reference (//host/p) names its host, so against an http or https URL with no declared base it is
+ *   compared by host, and by path, query and fragment when the host is the same (0.2.65, M9 of the outside audit of
+ *   2026-12-15); against a URL of another scheme it is ruled out, as is an empty reference;
+ * - a dot segment, an empty or network-path reference through a declared <base href>, or one the parser refuses: not
+ *   ruled out.
  */
 export function relativeHrefExcludes(rawHref: string, resolved: string, viaBase = false): boolean {
   let u: URL;
@@ -1822,10 +1826,25 @@ export function relativeHrefExcludes(rawHref: string, resolved: string, viaBase 
     return false;
   }
   const x = urlParserInput(rawHref);
-  if (x === '') return false;
   // The path part reads a backslash as a slash for an http or https base; a query or a fragment does not.
   const path = (x.split(/[?#]/, 1)[0] ?? '').replace(/\\/g, '/');
-  if (path.startsWith('//')) return false;
+  const webTarget = u.protocol === 'http:' || u.protocol === 'https:';
+  // A URL of another scheme (javascript:, mailto:, tel:) that no declared base gave: an empty or network-path reference
+  // takes the http or https scheme of its base, so it can never equal it (0.2.65, M9).
+  if (!viaBase && !webTarget && (x === '' || path.startsWith('//'))) return true;
+  if (x === '') return false;
+  if (path.startsWith('//')) {
+    if (viaBase || !webTarget) return false;
+    // A network-path reference names its host, and its path, query and fragment, whatever the base is; only the scheme
+    // comes from the base, so a different host or a different part is ruled out and an equal one is not.
+    try {
+      const nu = new URL(x, 'https://h.invalid/');
+      // host includes a port that is not the default of the scheme, so another port is another origin.
+      return nu.host !== u.host || nu.pathname !== u.pathname || nu.search !== u.search || nu.hash !== u.hash;
+    } catch {
+      return false;
+    }
+  }
   let n: URL;
   try {
     // Only the written parts are read from this: the path of a root-relative or path-relative reference does not depend

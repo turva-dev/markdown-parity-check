@@ -2104,9 +2104,12 @@ function handleInlineHtmlBlock(ctx: Ctx, node: InlineHtmlNode, blockTag: string 
   if (primary.aborted) {
     restoreState();
     if (blockTag !== null) startBlock(ctx, blockTag);
+    const issuesBefore = ctx.issues.length;
+    let fallbackText = '';
     withReopened(ctx, () => readUnlessHidden(ctx, () => {
       const run: InlineRun = { text: '', links: [] };
       inlineChildren(ctx, node.children, run, blockLine);
+      fallbackText = run.text;
       const text = strictNormalize(run.text);
       if (text !== '') {
         push(ctx, node.type === 'heading'
@@ -2114,6 +2117,12 @@ function handleInlineHtmlBlock(ctx: Ctx, node: InlineHtmlNode, blockTag: string 
           : { type: listItem ? 'listItem' : 'paragraph', text, ...shownField(run.text), links: run.links, ...(listItem ? { list: listItem } : {}) }, node);
       }
     }));
+    // The fallback reads the paragraph without its tags, so a tail such as an open <div> after the spans is never seen.
+    // When the read found nothing to report, the fallback itself is the finding (0.2.65, M8 of the outside audit of
+    // 2026-12-15): it never passes silently, and a --strict run rejects it like any warning.
+    if (ctx.issues.length === issuesBefore) {
+      ctx.issues.push({ code: 'MARKDOWN_INLINE_HTML_UNSUPPORTED', severity: 'warning', message: 'A paragraph or heading holds more open inline HTML elements than the nesting depth limit allows for, so it was read without its inline tags and the structure after the open elements could not be checked.', ...(blockLine !== undefined ? { line: blockLine } : {}), excerpt: excerpt(fallbackText) });
+    }
     return;
   }
 
