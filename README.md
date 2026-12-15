@@ -76,10 +76,10 @@ A value outside these ranges, or one that is not a plain run of digits, stops th
 
 ### Example output
 
-This is the text report for the matching fixture pair in this repository, run with version 0.2.63 on 2026-12-13 with the command in the Development section. The list of limitations at the end of the text report is omitted:
+This is the text report for the matching fixture pair in this repository, run with version 0.2.64 on 2026-12-15 with the command in the Development section. The list of limitations at the end of the text report is omitted:
 
 ```text
-markdown-parity-check 0.2.63 (offline mode)
+markdown-parity-check 0.2.64 (offline mode)
 Result: PASS (0 error(s), 0 warning(s), 1 info)
 
 HTML:     test/fixtures/same/page.html (file, 1,017 bytes, base https://example.com/page)
@@ -194,7 +194,7 @@ Both use the comparison core of this package. They differ in which pages they re
 
 The hosted page also answers a JSON POST, described on the page. It runs the release of this package pinned in [turva-worker](https://github.com/turva-dev/turva-worker), which can be older than the latest npm release, and the report's `toolVersion` field shows which release produced it.
 
-A hosted check can fail on turva.dev's own pages as well. On 2026-09-11 the check of https://turva.dev/tools returned `fail` with five errors. That page's Markdown carries a Related heading and four links that the HTML page leaves out, and the report listed each of them. The same four targets are links inside that page's tool cards, so the report found a missing structure and not missing content. The page passed again on 2026-10-02. [HTML and Markdown can disagree](https://turva.dev/blog/html-and-markdown-can-disagree) reads that result in full.
+A hosted check can fail on turva.dev's own pages as well. On 2026-09-11 the check of https://turva.dev/tools returned `fail` with five errors. That page's Markdown carries a Related heading and four links that the HTML page leaves out, and the report listed each of them. The same four targets are links inside that page's tool cards, so the report found a missing structure and not missing content. The page passed again on 2026-10-02. The blog post [HTML and Markdown can disagree](https://turva.dev/blog/html-and-markdown-can-disagree) describes the failed check of 2026-09-11 in full.
 
 Some limits are not in the table:
 
@@ -247,7 +247,7 @@ Set `maxSimilarityWork` when the library compares untrusted documents. The limit
 
 The library has no time limit and no memory limit of its own. A program that compares untrusted documents needs a time limit and a memory limit of its own, enforced outside the calling thread, for example in a worker thread, in a separate process or in an isolate with a CPU limit. `run` is synchronous, so a timer in the same thread cannot interrupt it, and the command line uses a worker thread for that reason. The link target limits under the limits of the method and the raw wrapper limit of 2 097 152 characters, `MAX_RAW_WRAPPER_WORK` in the source, are a `RunError` as well.
 
-Some costs come from the parsers and are not bounded by this package. The table rule of `micromark-extension-gfm` and the bare link rule of `mdast-util-find-and-replace` take more than linear time, and for a table the cost shows at ordinary sizes. In hand timings of `run` with Node.js 26 on one development machine on 2026-11-22, a two-column table of 8 KiB took about 40 ms, 16 KiB about 110 ms, 32 KiB about 600 ms and 64 KiB, 6 552 rows, about 3 s. In earlier hand timings a table of 10 000 one-cell rows and one row of 30 000 cells, under 250 kB, took tens of seconds to parse, and so did 100 000 bare links in one paragraph, 2.8 MB. A document with very many blocks needs a lot of memory. A document of 650 000 paragraphs inside 1 000 nested elements, 5 MiB, ran out of memory at about 4 GB, which ends a library process, while the command line stops the same run with exit code 2.
+Some costs come from the parsers and are not bounded by this package. The costs of nested lists, nested links and elements left open are described in [SECURITY.md](https://github.com/turva-dev/markdown-parity-check/blob/main/SECURITY.md#network-and-file-access). The table rule of `micromark-extension-gfm` and the bare link rule of `mdast-util-find-and-replace` take more than linear time, and for a table the cost shows at ordinary sizes. In hand timings of `run` with Node.js 26 on one development machine on 2026-11-22, a two-column table of 8 KiB took about 40 ms, 16 KiB about 110 ms, 32 KiB about 600 ms and 64 KiB, 6 552 rows, about 3 s. In earlier hand timings a table of 10 000 one-cell rows and one row of 30 000 cells, under 250 kB, took tens of seconds to parse, and so did 100 000 bare links in one paragraph, 2.8 MB. A document with very many blocks needs a lot of memory. A document of 650 000 paragraphs inside 1 000 nested elements, 5 MiB, ran out of memory at about 4 GB, which ends a library process, while the command line stops the same run with exit code 2.
 
 The caller fetches the pages and decides which addresses are allowed. The address policy that the command applies is exported as `assertPublicHost` and `isPublicAddress`. `assertPublicHost` takes `url.hostname` of a parsed `URL`, because the URL parser has already written a literal such as `2130706433` or `0x7f.0.0.1` as dotted decimal by then. A caller that checks the host and the resolved addresses and then lets `fetch()` resolve the name again can be sent to another address by a DNS answer that changes in between. The package exports no helper that pins the checked address, while the command connects to the address it checked.
 
@@ -294,12 +294,12 @@ After CI passes on the main branch, `.github/workflows/release.yml` packs the ta
 GitHub Actions publishes every version from 0.1.2 on with npm trusted publishing, and each one carries a provenance attestation. To check one, install it in an empty directory and ask npm to verify the signatures, with the version you want to check:
 
 ```sh
-mkdir verify-mpc && cd verify-mpc && npm init -y && npm install markdown-parity-check@0.2.63 --ignore-scripts && npm audit signatures
+mkdir verify-mpc && cd verify-mpc && npm init -y && npm install markdown-parity-check@0.2.64 --ignore-scripts && npm audit signatures
 ```
 
 `npm audit signatures` checks the registry signature and the provenance attestation of each installed package that has one. The attestation of this package names three things to compare with what you expect: the repository, the workflow file `.github/workflows/release.yml` and the commit that produced the tarball. The npm version page shows them under Provenance. GitHub Actions built versions up to and including 0.2.43 in `github.com/erekola/markdown-parity-check`, before the repository moved to the turva-dev organization on 2026-11-25, and every later release in `github.com/turva-dev/markdown-parity-check`.
 
-Tag `v0.2.63` must point at that same commit, and `gh api repos/turva-dev/markdown-parity-check/commits/v0.2.63 --jq .sha` prints it. A mismatch is a reason not to use that version. Provenance proves which workflow built a release and from which commit. It does not prove that the code is safe, so reading the source and the dependencies stays your job.
+Tag `v0.2.64` must point at that same commit, and `gh api repos/turva-dev/markdown-parity-check/commits/v0.2.64 --jq .sha` prints it. A mismatch is a reason not to use that version. Provenance proves which workflow built a release and from which commit. It does not prove that the code is safe, so reading the source and the dependencies stays your job.
 
 ## Security
 

@@ -24,5 +24,8 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci --ignore-scripts
+      # Fails the build on a runtime dependency with a moderate or worse advisory, so the
+      # statement in SECURITY.md about the last audit does not rest on a check run by hand.
+      - run: npm audit --omit=dev --audit-level=moderate
       - run: npm run typecheck
       - run: npm test

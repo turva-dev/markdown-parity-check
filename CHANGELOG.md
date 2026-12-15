@@ -2,6 +2,17 @@
 
 Each section is the change list of one release. The release workflow uses the section of the released version as the GitHub release notes and stops the release when that section is missing.
 
+## 0.2.64 (2026-12-15)
+
+Documentation and package metadata only. No comparison result, finding code or exit code changed from 0.2.63.
+
+- SECURITY.md states the provenance attestation for every published version from 0.1.2 to 0.2.63, 66 versions, as read from the registry on 2026-12-15.
+- The README names the date of the failed hosted check of turva.dev's tools page and says that the linked blog post describes that check.
+- The README points to SECURITY.md for the costs of nested lists, nested links and open elements, next to the parser costs it already listed.
+- `package.json` `author` and `homepage` now match the sibling package: author `Erik Rekola (https://turva.dev)` and homepage https://turva.dev/markdown-parity-check.
+- CI runs `npm audit --omit=dev --audit-level=moderate`.
+- The README example and the verify command name 0.2.64.
+
 ## 0.2.63 (2026-12-13)
 
 Documentation only. No comparison result, finding code or exit code changed from 0.2.62. These README sentences now say what the code does:
