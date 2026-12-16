@@ -2,6 +2,16 @@
 
 Each section is the change list of one release. The release workflow uses the section of the released version as the GitHub release notes and stops the release when that section is missing.
 
+## 0.2.66 (2026-12-15)
+
+Masking of invisible characters in link targets and redirect addresses, and documentation. Only the text a report shows changes. No finding code, comparison key, pass or fail result or exit code changes, because the masking changes only what is displayed, not what is compared.
+
+- Up to 0.2.65, a target that held an `@` behind a leading U+2800, U+FFFC or noncharacter code point, such as U+FDD0 or U+FFFF, was shown as written, user name and password included. U+2800 is the braille blank and U+FFFC the object replacement character. Such a target is now shown as `***`, the way a target behind a leading format character such as U+200B already was. Control and format characters, default-ignorable code points, line and paragraph separators, noncharacters, U+FFFC and U+2800 inside a target are now left out when the shapes are checked. A target that starts with a slash, U+200B and a slash, followed by `user:password@host.example/x`, looks like an authority to a reader but is a path to the URL parser. It is now shown as `//***`. When the tool follows a `Location` header of that shape, the final address is shown as its scheme and `//***/`, as for the other masked shapes. A target without an `@` and an address that reads the same with and without the invisible characters are shown as written. The documented limits stay: a password that starts with `/`, and a relative path such as `/user:password@host.example`, are still shown.
+- docs/masking.md describes the wider coverage.
+- SECURITY.md says that CI runs `npm audit --omit=dev --audit-level=moderate`. It also says that every release from version 0.1.2 on carries a provenance attestation, in place of a count of versions on one day.
+- The README and SECURITY.md say that the `--selector` value is trusted input that css-select runs as written, that a long chain of descendant combinators over a deep document can take seconds, and that the command line stops such a run at the `--timeout-ms` deadline with exit code 2. The selector parsing itself is unchanged.
+- The README example and the verify command name 0.2.66.
+
 ## 0.2.65 (2026-12-15)
 
 This release makes two behaviour changes from the outside audit of 2026-12-15, findings M8 and M9. The maintainer decided both. The set of inputs that pass has changed: some pairs that exited 0 before now give an error or a warning.

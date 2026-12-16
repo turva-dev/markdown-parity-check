@@ -1582,8 +1582,19 @@ const SPECIAL_SCHEMES = new Set(['ftp', 'file', 'http', 'https', 'ws', 'wss']);
 
 /** Leading characters a reader does not see but the URL parser keeps: the Unicode white space, U+0085, U+180E,
  * U+200B and U+FFFD, which the Markdown parser writes for a NUL, and since 0.2.47 every format character (category Cf,
- * such as U+2060, U+200C, U+200D, U+200E and U+00AD) and every default-ignorable code point. */
-const EDGE_INVISIBLE = new RegExp('^[\\s\\x7f-\\x9f' + String.fromCharCode(0x85, 0x180e, 0x200b, 0xfffd) + '\\p{Cf}\\p{Default_Ignorable_Code_Point}]+', 'u');
+ * such as U+2060, U+200C, U+200D, U+200E and U+00AD) and every default-ignorable code point. Since 0.2.66 (U3 of the outside
+ * audit of 2026-12-15) it also holds U+2800 (braille blank), U+FFFC (object replacement character) and every noncharacter
+ * code point, which are not format characters but are invisible in the same way. */
+const EDGE_INVISIBLE = new RegExp('^[\\s\\x7f-\\x9f' + String.fromCharCode(0x85, 0x180e, 0x200b, 0xfffd, 0x2800, 0xfffc) + '\\p{Cf}\\p{Default_Ignorable_Code_Point}\\p{Noncharacter_Code_Point}]+', 'u');
+
+/** The same characters anywhere in a target, as turva-llms-txt-validator 0.10.13 removes them from site text before it
+ * masks (cleanSiteText): control and format characters, default-ignorable code points, line and paragraph separators,
+ * noncharacters, U+FFFC and U+2800. A reader does not see them, so `/` + U+200B + `/user:secret@host/x` reads as an
+ * authority although the URL parser reads a path. */
+const INVISIBLE_ANYWHERE = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\p{Zl}\p{Zp}\p{Noncharacter_Code_Point}\uFFFC\u2800]/gu;
+const INVISIBLE_PROBE = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\p{Zl}\p{Zp}\p{Noncharacter_Code_Point}\uFFFC\u2800]/u;
+/** A written authority start: an optional scheme word, then two slashes or backslashes. */
+const AUTHORITY_START = /^(?:([a-z][a-z0-9+.-]*):)?[\/\\]{2}/i;
 
 /**
  * What a report shows in place of a link target whose user information the URL parser and a person may read at
@@ -1629,6 +1640,18 @@ export function movedUserinfoMask(written: string): string | null {
   // A leading invisible character makes the parser read the whole target as a relative path, whatever follows it, so
   // nothing of it is shown (fifth independent check: U+2003 before user:secret@host/p or https:///user:secret@host).
   if (h !== own) return '***';
+  // An invisible character inside the target (0.2.66, U3): a reader sees the text without it, the URL parser keeps it.
+  // The text without them is read by these rules first. A target that only reads as an authority once they are gone, as
+  // in "/" + U+200B + "/user:secret@host/x", shows "//***" (or its scheme and "//***"), because the parser reads a path.
+  if (INVISIBLE_PROBE.test(h)) {
+    const clean = h.replace(INVISIBLE_ANYWHERE, '');
+    if (clean !== h) {
+      const cleanMask = movedUserinfoMask(clean);
+      if (cleanMask !== null) return cleanMask;
+      const seen = AUTHORITY_START.exec(clean);
+      if (seen !== null && !AUTHORITY_START.test(h)) return seen[1] === undefined ? '//***' : `${seen[1].toLowerCase()}://***`;
+    }
+  }
   // The scheme word runs to the first colon unless a slash, backslash, ?, # or @ comes first, so "ht tps:" is a word
   // the parser refuses, not a relative path (fifth check).
   const word = /^([^\/\\?#@:]+):/.exec(h);
