@@ -164,7 +164,41 @@ function echoValue(value: string): string {
  * holds an '@', "://" or a '?' or '#' followed by an equals sign can hold a credential, and that one is masked as an
  * address is, with a marker after it, because the masked text is no longer the name of the file. */
 function echoPath(value: string): string {
-  return /@|:\/\/|[?#][\s\S]*=/.test(value) ? `${maskOption(value)} [name masked]` : oneLineText(value);
+  if (/@|:\/\/|[?#][\s\S]*=/.test(value)) return `${maskOption(value)} [name masked]`;
+  const shown = oneLineText(value);
+  echoedPaths.add(shown);
+  return shown;
+}
+
+/** The file names that echoPath showed unmasked. Every stderr line still goes through redactText, which reads a word that
+ * starts with a slash as a link target and cut "/home/x/q#a.txt" to "/home/x/q" on Linux, so the D2 fix held only for a
+ * Windows path (CI of 0.2.67 on ubuntu-latest). Such a name holds no "@", no "://" and no '?' or '#' followed by an equals
+ * sign, so redactStderr keeps it out of that pass and puts it back afterwards. */
+const echoedPaths = new Set<string>();
+
+/** redactText for a stderr line, with the file names that echoPath showed unmasked kept as they were written. A name is
+ * kept only where it stands as the name of a message: after the start of the text, a space or an opening parenthesis,
+ * and before the end, a space, a colon followed by a space, or a closing parenthesis. Inside a longer word, as in
+ * "?token=secret" after a name "?token", it is not kept, so redactText still reads that word whole (independent check
+ * of the fix, F1). */
+function redactStderr(text: string): string {
+  const kept: string[] = [];
+  let guarded = text;
+  for (const shown of [...echoedPaths].sort((a, b) => b.length - a.length)) {
+    if (shown === '' || !guarded.includes(shown)) continue;
+    const escaped = shown.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const at = new RegExp(`(^|\\s|\\()${escaped}(?=$|\\s|: |\\))`, 'g');
+    const token = `MPCECHOEDPATH${kept.length}X`;
+    const next = guarded.replace(at, (_m, lead: string) => lead + token);
+    if (next === guarded) continue;
+    guarded = next;
+    kept.push(shown);
+  }
+  let out = redactText(guarded);
+  kept.forEach((shown, i) => {
+    out = out.split(`MPCECHOEDPATH${i}X`).join(shown);
+  });
+  return out;
 }
 
 /** What the system says of a failed file operation, without the path it quotes: the path is the argument, echoed on its
@@ -466,7 +500,10 @@ export async function main(argv: string[], io: CliIo = { stdout: (s) => process.
   // gave or a header a server sent, and up to 0.2.11 stderr printed both as they were (found by an outside review
   // 2026-09-26).
   const raw = io;
-  io = { stdout: raw.stdout, stderr: (s) => raw.stderr(oneLineStderr(redactText(s))) };
+  // The names that a run echoes belong to that run: a name kept from an earlier call in the same process must not shield
+  // a later line (independent check of the fix, F1).
+  echoedPaths.clear();
+  io = { stdout: raw.stdout, stderr: (s) => raw.stderr(oneLineStderr(redactStderr(s))) };
   let args: CliArgs;
   try {
     args = parseCliArgs(argv);

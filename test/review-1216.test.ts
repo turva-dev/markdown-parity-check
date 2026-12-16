@@ -182,6 +182,39 @@ describe('K5: the CLI echoes (0.2.67)', () => {
     assert.notEqual(r.code, 0);
     assert.ok(r.err.includes(path.join(tmp, 'missing#1.html')), r.err);
   });
+  it('a path that starts with a slash keeps its number sign on stderr too (CI of 0.2.67 on ubuntu-latest)', async () => {
+    // stderr goes through redactText, which read "/dir/q#a.txt" as a link target and cut it to "/dir/q". A path without a
+    // drive letter is the Linux shape, and on Windows it resolves on the current drive, so the case runs everywhere.
+    const posix = tmp.replace(/^[A-Za-z]:/, '').replace(/\\/g, '/');
+    const file = `${posix}/s#b.txt`;
+    const r = await cli(['--html-file', path.join(tmp, 'a.html'), '--markdown-file', path.join(tmp, 'a.md'), '--format', 'json', '--output', file]);
+    assert.equal(r.code, 0, r.err);
+    assert.ok(r.err.includes(`Report written to ${file} (PASS, exit 0).`), r.err);
+    const missing = `${posix}/gone#2.html`;
+    const m = await cli(['--html-file', missing, '--markdown-file', path.join(tmp, 'a.md')]);
+    assert.notEqual(m.code, 0);
+    assert.ok(m.err.includes(`Cannot read ${missing}:`), m.err);
+  });
+  it('a slash path whose name is masked still hides the secret on stderr (control)', async () => {
+    const posix = tmp.replace(/^[A-Za-z]:/, '').replace(/\\/g, '/');
+    const r = await cli(['--html-file', path.join(tmp, 'a.html'), '--markdown-file', path.join(tmp, 'a.md'), '--output', `${posix}/t#k=${CANARY}.json`]);
+    assert.equal(r.code, 0, r.err);
+    assert.ok(!r.err.includes(CANARY), r.err);
+    assert.match(r.err, /\[name masked\]/);
+  });
+  it('a name echoed by an earlier call does not shield a later line of another call (independent check of the fix, F1)', async () => {
+    const posix = tmp.replace(/^[A-Za-z]:/, '').replace(/\\/g, '/');
+    const name = `${posix}/p?token`;
+    await cli(['--html-file', name, '--markdown-file', path.join(tmp, 'a.md')]);
+    let err = '';
+    const code = await main(['--url', 'https://example.com/'], { stdout: () => {}, stderr: (s) => (err += s) }, {
+      fetch: async () => {
+        throw new Error(`upstream said ${name}=${CANARY} and ${name} ${name}?token=${CANARY}`);
+      },
+    });
+    assert.notEqual(code, 0);
+    assert.ok(!err.includes(CANARY), err);
+  });
   it('the success line of an ordinary --output path is shown as it is (control)', async () => {
     const file = path.join(tmp, 'report.json');
     const r = await cli(['--html-file', path.join(tmp, 'a.html'), '--markdown-file', path.join(tmp, 'a.md'), '--format', 'json', '--output', file]);
