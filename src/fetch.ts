@@ -10,7 +10,7 @@ import zlib from 'node:zlib';
 import type { Readable } from 'node:stream';
 import type { LookupFunction } from 'node:net';
 import { assertPublicHost, assertPublicResolved, BlockedAddressError, ipVersion } from './netguard.js';
-import { maskBareUserinfo, maskUrl, movedUserinfoMask, redactText } from './normalize.js';
+import { maskBareUserinfo, maskEnteredValue, maskUrl, movedUserinfoMask, redactText } from './normalize.js';
 import { TOOL_NAME, TOOL_VERSION } from './version.js';
 
 export type FetchErrorKind = 'invalid_url' | 'blocked' | 'timeout' | 'too_large' | 'redirect_loop' | 'too_many_redirects' | 'network' | 'protocol';
@@ -75,7 +75,9 @@ export function validateUrl(input: string): URL {
   try {
     u = new URL(input);
   } catch {
-    throw new FetchError('invalid_url', input, `Not a valid absolute URL: ${movedUserinfoMask(input) ?? maskUrl(input)}`);
+    // The value goes through the one masking of a typed-in value (0.2.67, K5): a "token@host" that is no URL is shown as
+    // ***@host, as the command line shows the same shape in --format.
+    throw new FetchError('invalid_url', input, `Not a valid absolute URL: ${maskEnteredValue(input)}`);
   }
   if (u.protocol !== 'http:' && u.protocol !== 'https:') {
     throw new FetchError('protocol', input, `Only http and https URLs are fetched (got ${u.protocol}).`);

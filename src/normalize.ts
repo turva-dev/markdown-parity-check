@@ -1340,12 +1340,15 @@ export function maskMovedUserinfoTokens(text: string): string {
   let own: UserinfoSpan[] | null = null;
   let bare: UserinfoSpan[] | null = null;
   // A tab right after a colon does not end the token, as it does not end the user information (findBareUserinfoSpans).
+  // The token ends at any white space, Unicode spaces included, as docs/masking.md says of report text. Letting only ASCII
+  // white space end it was measured in 0.2.67 (K1) and refused: a word joined to its neighbours by U+00A0 then reached the
+  // masking as one token, and "Ota yhteytta:" + U+00A0 + "info@example.fi" became "Ota ***".
   return text.replace(/(?:[^\s<>"]|(?<=:)\t)+/gu, (token, offset: number) => {
     if (!token.includes('@')) return token;
     const [lead, end] = tokenCore(token);
     const core = token.slice(lead, end);
     const shown = movedUserinfoMask(core);
-    if (shown === null || !credentialShaped(core)) return token;
+    if (shown === null || !(credentialShaped(core) || bareBehindInvisible(core) !== null)) return token;
     own ??= findUserinfoSpans(text, true);
     bare ??= findBareUserinfoSpans(text);
     // Left to those rules only when one of them ends at the last "@" of the token, so that it masks as far as this one
@@ -1527,8 +1530,40 @@ export function maskUrl(url: string): string {
   // number sign in front of its last "@" (0.2.59, n59 of the review of 2026-12-10): the "***@" may be one that the first pass
   // made out of a later "@", as in https://user:secret?a:b@host/p, or one that stood in the text, as in
   // https://CORP\erik:secret@host/***@, and the password stood in front of it.
-  if (plain.includes('***@') && !delimiterBeforeLastAt(url)) return plain;
+  // The "***@" must stand in the authority of the result (0.2.67, K3): a "***@" that the target itself holds, as in
+  // my_app://user:secret@host.example/***@, is text and tells nothing about what was masked.
+  if (plain.includes('***@') && !delimiterBeforeLastAt(url) && maskInAuthority(plain)) return plain;
   return moved;
+}
+
+/** The masked form of a text whose bare user information (user:secret@host.example/p) only shows once the listed invisible
+ * characters are taken out, or null when taking them out reveals nothing the written text does not show already (0.2.67,
+ * K2). The host of such a text holds a character that maskBareUserinfo does not read as part of a host name, so the written
+ * text was shown whole, although a reader sees "user:secret@host.example". */
+function bareBehindInvisible(text: string): string | null {
+  const listed = text.replace(INVISIBLE_LISTED, '');
+  if (listed === text) return null;
+  const bare = maskBareUserinfo(listed);
+  return bare !== listed && maskBareUserinfo(text) === text ? bare : null;
+}
+
+/** Whether the URL parser finds a user name or a password in a target, read against an https base when it has no scheme. */
+function parsedUserinfo(text: string): boolean {
+  try {
+    const u = new URL(text, 'https://base.invalid/');
+    return u.username !== '' || u.password !== '';
+  } catch {
+    return false;
+  }
+}
+
+/** Whether the authority of a result, the text after an optional scheme and up to the first slash, backslash, question
+ * mark or number sign, holds the "***@" that a mask writes. */
+function maskInAuthority(plain: string): boolean {
+  const start = /^(?:[a-z][a-z0-9+.-]*:)?[\/\\]{0,2}/i.exec(plain)!;
+  const rest = plain.slice(start[0].length);
+  const end = rest.search(/[\/\\?#]/);
+  return (end < 0 ? rest : rest.slice(0, end)).includes('***@');
 }
 
 /** Whether the authority that follows "scheme://" in a written address holds a backslash, a question mark or a number sign in
@@ -1543,6 +1578,46 @@ function delimiterBeforeLastAt(written: string): boolean {
   const slash = tail.indexOf('/');
   const end = slash >= 0 && slash < lastAt ? slash : lastAt;
   return /[\\?#]/.test(tail.slice(0, end));
+}
+
+/**
+ * A value that a person typed or passed in, as an error, a report or a form may repeat it (0.2.67, K6): the one masking
+ * function of the command line and of the hosted check, which had two copies of its rules. The kind says what the value is.
+ *
+ * - "address", the default, is a URL or a base: the reading a link target gets comes first (0.2.43, PF2 and PF4 of the
+ *   second outside masking run), then maskUrl for what the URL parser reads with a host. When the value holds an "@" and
+ *   the parser finds no host (user:secret@example.com parses as an opaque URL, and some shapes do not parse at all), or
+ *   it holds white space (0.2.50, F13: "https://example.com/p user:secret@other.example/q" parses, the space becomes %20
+ *   in the path), everything up to the last "@" is shown as ***, whatever slashes, question marks or number signs come
+ *   before it. What follows the last "@" has its query values masked and its fragment dropped.
+ * - "selector" is a CSS selector, which is no address and is shown as written when it holds no "@". One that holds an "@"
+ *   is read as an address: the reading a link target gets, or everything up to the last "@" as ***, whatever the parser
+ *   would read, so a selector that is a pasted URL with a password in its path never reaches a report (0.2.43; R1/n15).
+ *
+ * Line feeds and carriage returns are not changed here: a caller that prints on one line writes them as \n and \r itself.
+ */
+export function maskEnteredValue(value: string, kind: 'address' | 'selector' = 'address'): string {
+  if (kind === 'selector') return value.includes('@') ? movedUserinfoMask(value) ?? `***@${value.slice(value.lastIndexOf('@') + 1)}` : value;
+  // The reading a link target gets comes first (0.2.43, PF2 and PF4 of the second outside masking run): maskUrl alone
+  // showed ftp://corp.example\erik:secret@example.com/ as ftp://corp.example/erik:secret@example.com/.
+  const moved = movedUserinfoMask(value);
+  if (moved !== null) return moved;
+  const plain = value.replace(/[\t\n\r]/g, '');
+  let hasHost = false;
+  try {
+    hasHost = new URL(plain).host !== '';
+  } catch {
+    hasHost = false;
+  }
+  const at = plain.lastIndexOf('@');
+  // A value that holds white space and an '@' takes the '***@' reading even when it parses with a host (0.2.50, F13 of
+  // the outside review of 2026-12-05): "https://example.com/p user:secret@other.example/q" parses, the space becomes
+  // %20 in the path, and maskUrl showed the password of the second address.
+  if ((hasHost && !/\s/.test(plain)) || at < 0) return maskUrl(value);
+  const rest = plain.slice(at + 1);
+  const stop = rest.search(/[?#]/);
+  const tail = stop < 0 ? rest : rest.slice(0, stop) + (rest[stop] === '?' ? '?***' : '');
+  return '***@' + tail;
 }
 
 /** Masks query values, drops the fragment and removes user information of an absolute or relative href for
@@ -1587,12 +1662,19 @@ const SPECIAL_SCHEMES = new Set(['ftp', 'file', 'http', 'https', 'ws', 'wss']);
  * code point, which are not format characters but are invisible in the same way. */
 const EDGE_INVISIBLE = new RegExp('^[\\s\\x7f-\\x9f' + String.fromCharCode(0x85, 0x180e, 0x200b, 0xfffd, 0x2800, 0xfffc) + '\\p{Cf}\\p{Default_Ignorable_Code_Point}\\p{Noncharacter_Code_Point}]+', 'u');
 
-/** The same characters anywhere in a target, as turva-llms-txt-validator 0.10.13 removes them from site text before it
- * masks (cleanSiteText): control and format characters, default-ignorable code points, line and paragraph separators,
- * noncharacters, U+FFFC and U+2800. A reader does not see them, so `/` + U+200B + `/user:secret@host/x` reads as an
- * authority although the URL parser reads a path. */
-const INVISIBLE_ANYWHERE = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\p{Zl}\p{Zp}\p{Noncharacter_Code_Point}\uFFFC\u2800]/gu;
-const INVISIBLE_PROBE = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\p{Zl}\p{Zp}\p{Noncharacter_Code_Point}\uFFFC\u2800]/u;
+/** Every character that is not a printable ASCII character (U+0021 to U+007E), anywhere in a target (0.2.67, K1). The
+ * shape of a target is decided without them: a reader does not see an invisible character, and a space, a combining mark
+ * or U+FFFD between two slashes hides the authority from the URL parser just as U+200B does, so `/` + U+2003 + `/user:secret@host/x`
+ * reads as an authority although the parser reads a path. A list of such characters was extended one class at a time
+ * (0.2.47, 0.2.66) and each outside review found the next class; the rule is the complement of the characters a path
+ * is written with instead of a list. The target is then read as written, so what is shown is decided as before. */
+const INVISIBLE_ANYWHERE = /[^\x21-\x7e]/gu;
+const INVISIBLE_PROBE = /[^\x21-\x7e]/u;
+/** The characters that docs/masking.md names as invisible: control and format characters, default-ignorable code points,
+ * line and paragraph separators, noncharacters, U+FFFC and U+2800. Only these are taken out of a host to read what is
+ * left (0.2.67, K2): a host that holds a letter outside ASCII is shown as written, and so is one that holds a combining
+ * mark or U+FFFD, which are text. */
+const INVISIBLE_LISTED = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\p{Zl}\p{Zp}\p{Noncharacter_Code_Point}\uFFFC\u2800]/gu;
 /** A written authority start: an optional scheme word, then two slashes or backslashes. */
 const AUTHORITY_START = /^(?:([a-z][a-z0-9+.-]*):)?[\/\\]{2}/i;
 
@@ -1650,14 +1732,28 @@ export function movedUserinfoMask(written: string): string | null {
       if (cleanMask !== null) return cleanMask;
       const seen = AUTHORITY_START.exec(clean);
       if (seen !== null && !AUTHORITY_START.test(h)) return seen[1] === undefined ? '//***' : `${seen[1].toLowerCase()}://***`;
+      // Fifth check round of 0.2.67: a gap after two slashes, as in "//" + U+2800 + "/user:secret@host/x". Both forms
+      // start like an authority, but the URL parser reads the gap as the host and the rest as a path, while the text
+      // without the gap ("///user:secret@host/x") carries user information. The parser and a reader disagree, so only
+      // the scheme and "//***" are shown.
+      if (seen !== null && parsedUserinfo(clean) && !parsedUserinfo(h)) {
+        return seen[1] === undefined ? '//***' : `${seen[1].toLowerCase()}://***`;
+      }
     }
+    // A user information that only shows once the listed invisible characters are gone, as in "user:secret@host" + U+200B
+    // + ".example/p" (0.2.67, K2): the text without them holds a bare user information that the written text, whose
+    // host is no host to maskBareUserinfo, does not show. The masked form of the text without them is shown.
+    const behind = bareBehindInvisible(h);
+    if (behind !== null) return behind;
   }
   // The scheme word runs to the first colon unless a slash, backslash, ?, # or @ comes first, so "ht tps:" is a word
   // the parser refuses, not a relative path (fifth check).
   const word = /^([^\/\\?#@:]+):/.exec(h);
   if (word !== null && !/^[a-z][a-z0-9+.-]*$/i.test(word[1]!)) return '***';
   const name = word === null ? '' : word[1]!.toLowerCase();
-  if (ADDRESS_SCHEMES.has(name)) return null;
+  // An address scheme is read as an address, shown as written, unless two slashes or backslashes follow its colon
+  // (0.2.67, K4): mailto:///user:secret@host and sip://user:pa?secret@host are authorities, and are read as one.
+  if (ADDRESS_SCHEMES.has(name) && !/^[\/\\]{2}/.test(h.slice(word![0].length))) return null;
   const special = word === null || SPECIAL_SCHEMES.has(name);
   const rest = word === null ? h : h.slice(word[0].length);
   const shown = word === null ? '//***' : `${name}://***`;

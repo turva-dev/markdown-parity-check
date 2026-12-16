@@ -16,5 +16,7 @@ export type { Finding, FindingSide, Severity, Direction } from './model.js';
 // what the URL parser reads, and a caller that passed it https:/user:secret@host/x or user:secret@host.example/p got
 // the password back. maskUrl adds the readings of a moved and a scheme-less user information, for relative hrefs too.
 export { maskUrl, maskUrl as maskHref, redactText } from './normalize.js';
+// The one masking of a value that was typed in (0.2.67, K6): the command line and the hosted check both echo it.
+export { maskEnteredValue } from './normalize.js';
 export { ipVersion, isPublicAddress, isPublicIPv4, isPublicIPv6, assertPublicHost, assertPublicResolved, BlockedAddressError } from './netguard.js';
 export { TOOL_NAME, TOOL_VERSION } from './version.js';

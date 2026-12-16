@@ -5,7 +5,7 @@ import { FOREIGN_NODES, FOREIGN_NS, parseHtmlDocument, ParseDepthStop } from './
 import { selectAll, selectOne } from 'css-select';
 import { Element, Text, type AnyNode, type ChildNode, type Document, type ParentNode } from 'domhandler';
 import type { Block, Extraction, ExtractionIssue, Link, ListInfo } from './model.js';
-import { extractNumbers, looseNormalize, markBaseMaskedLinks, movedUserinfoMask, normalizeCode, redactText, resolveHref, shownField, shownNormalize, stripControlChars, strictNormalize } from './normalize.js';
+import { extractNumbers, looseNormalize, markBaseMaskedLinks, maskEnteredValue, normalizeCode, redactText, resolveHref, shownField, shownNormalize, stripControlChars, strictNormalize } from './normalize.js';
 
 export interface HtmlExtractOptions {
   /** Opt-in component semantics. The default keeps generic HTML visibility rules. */
@@ -998,7 +998,7 @@ function inExcludedSubtree(el: Element): boolean {
  * or everything up to the last at sign as ***, so a selector that is a pasted URL with a password never reaches a
  * report whole (0.2.43). */
 function selectorValue(selector: string): string {
-  return selector.includes('@') ? movedUserinfoMask(selector) ?? `***@${selector.slice(selector.lastIndexOf('@') + 1)}` : selector;
+  return maskEnteredValue(selector, 'selector');
 }
 
 function pickRoot(doc: Document, selector: string | undefined, notes: string[], issues: ExtractionIssue[]): { root: Element; strategy: string; confidence: 'high' | 'low' } {

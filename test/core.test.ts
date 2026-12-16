@@ -75,7 +75,7 @@ describe('library entry', () => {
     assert.deepEqual(Object.keys(core).sort(), [
       'AlignmentLimitError', 'BlockedAddressError', 'DEFAULT_LIMITS', 'LIMITATIONS', 'MAX_ALIGNMENT_PAIRS', 'MAX_NESTING_DEPTH', 'MAX_SIMILARITY_CANDIDATES', 'RunError',
       'TOOL_NAME', 'TOOL_VERSION', 'assertPublicHost', 'assertPublicResolved', 'checkAlignmentLimit', 'deliveryFindings', 'errorReport',
-      'ipVersion', 'isPublicAddress', 'isPublicIPv4', 'isPublicIPv6', 'maskHref', 'maskUrl', 'redactReport', 'redactText', 'renderJson', 'renderText', 'run',
+      'ipVersion', 'isPublicAddress', 'isPublicIPv4', 'isPublicIPv6', 'maskEnteredValue', 'maskHref', 'maskUrl', 'redactReport', 'redactText', 'renderJson', 'renderText', 'run',
     ].sort());
   });
 });

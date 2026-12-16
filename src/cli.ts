@@ -11,7 +11,7 @@ import { fetchUrl, FetchError, validateUrl, type FetchOptions, type FetchResult 
 import { renderJson, renderText } from './report.js';
 import { runWithDeadline } from './deadline.js';
 import { errorReport, RunError, type Report, type RunOptions, type SourceInput } from './run.js';
-import { maskUrl, movedUserinfoMask, redactText } from './normalize.js';
+import { maskEnteredValue, maskUrl, movedUserinfoMask, redactText } from './normalize.js';
 import { TOOL_NAME, TOOL_VERSION } from './version.js';
 
 export const HELP = `${TOOL_NAME} ${TOOL_VERSION}
@@ -147,26 +147,8 @@ function oneLineText(value: string): string {
 }
 
 function maskOptionRaw(value: string): string {
-  // The reading a link target gets comes first (0.2.43, PF2 and PF4 of the second outside masking run): maskUrl alone
-  // showed ftp://corp.example\erik:secret@example.com/ as ftp://corp.example/erik:secret@example.com/.
-  const moved = movedUserinfoMask(value);
-  if (moved !== null) return moved;
-  const plain = value.replace(/[\t\n\r]/g, '');
-  let hasHost = false;
-  try {
-    hasHost = new URL(plain).host !== '';
-  } catch {
-    hasHost = false;
-  }
-  const at = plain.lastIndexOf('@');
-  // A value that holds white space and an '@' takes the '***@' reading even when it parses with a host (0.2.50, F13 of
-  // the outside review of 2026-12-05): "https://example.com/p user:secret@other.example/q" parses, the space becomes
-  // %20 in the path, and maskUrl showed the password of the second address.
-  if ((hasHost && !/\s/.test(plain)) || at < 0) return maskUrl(value);
-  const rest = plain.slice(at + 1);
-  const stop = rest.search(/[?#]/);
-  const tail = stop < 0 ? rest : rest.slice(0, stop) + (rest[stop] === '?' ? '?***' : '');
-  return '***@' + tail;
+  // The rules moved to normalize.ts in 0.2.67 (K6), where the hosted check reads them too.
+  return maskEnteredValue(value, 'address');
 }
 
 /** A value from the command line, as an error may repeat it. A path is shown as it is. Anything that holds an '@', a
@@ -175,6 +157,14 @@ function maskOptionRaw(value: string): string {
  * (0.2.39, found by an outside review 2026-11-14). */
 function echoValue(value: string): string {
   return /[@?#]|:\/\//.test(value) ? maskOption(value) : oneLineText(value);
+}
+
+/** A file name from the command line, as an error or the success line may repeat it. The name is shown as it was written, so
+ * a name such as "q#a.txt" is never cut to "q", which names another file (D2 of the check of 2026-12-16). Only a name that
+ * holds an '@', "://" or a '?' or '#' followed by an equals sign can hold a credential, and that one is masked as an
+ * address is, with a marker after it, because the masked text is no longer the name of the file. */
+function echoPath(value: string): string {
+  return /@|:\/\/|[?#][\s\S]*=/.test(value) ? `${maskOption(value)} [name masked]` : oneLineText(value);
 }
 
 /** What the system says of a failed file operation, without the path it quotes: the path is the argument, echoed on its
@@ -308,7 +298,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
   if (args.output !== undefined) {
     const out = path.resolve(args.output);
     for (const input of [args.htmlFile, args.markdownFile]) {
-      if (input !== undefined && (samePath(out, path.resolve(input)) || sameFile(out, path.resolve(input)))) throw new CliError(`--output must not point at an input file (${echoValue(args.output)}).`);
+      if (input !== undefined && (samePath(out, path.resolve(input)) || sameFile(out, path.resolve(input)))) throw new CliError(`--output must not point at an input file (${echoPath(args.output)}).`);
     }
   }
   return args;
@@ -383,13 +373,13 @@ function readFileInput(file: string, base: string | null): SourceInput {
   try {
     regular = fs.statSync(file).isFile();
   } catch (err) {
-    throw new CliError(`Cannot read ${echoValue(file)}: ${errnoText(err)}`);
+    throw new CliError(`Cannot read ${echoPath(file)}: ${errnoText(err)}`);
   }
-  if (!regular) throw new CliError(`Cannot read ${echoValue(file)}: not a regular file`);
+  if (!regular) throw new CliError(`Cannot read ${echoPath(file)}: not a regular file`);
   try {
     body = fs.readFileSync(file, 'utf8');
   } catch (err) {
-    throw new CliError(`Cannot read ${echoValue(file)}: ${errnoText(err)}`);
+    throw new CliError(`Cannot read ${echoPath(file)}: ${errnoText(err)}`);
   }
   if (body.charCodeAt(0) === 0xfeff) body = body.slice(1);
   // movedUserinfoMask first: maskUrl showed https://CORP\erik:secret@host/dir/ as https://corp/erik:secret@host/dir/ (n6).
@@ -457,9 +447,11 @@ function emit(report: Report, args: CliArgs, io: CliIo): void {
         // Nothing more to do: the error below names the target.
       }
     }
-    throw new CliError(`Cannot write report to ${echoValue(args.output)}: ${errnoText(err)}`);
+    throw new CliError(`Cannot write report to ${echoPath(args.output)}: ${errnoText(err)}`);
   }
-  io.stderr(`Report written to ${args.output} (${report.summary.result.toUpperCase()}, exit ${report.summary.exitCode}).\n`);
+  // The path is echoed as the error path above echoes it (0.2.67, K5): a name that holds an "@", a question mark or a number
+  // sign is masked, and the line a CI log keeps does not repeat a credential-shaped path.
+  io.stderr(`Report written to ${echoPath(args.output)} (${report.summary.result.toUpperCase()}, exit ${report.summary.exitCode}).\n`);
 }
 
 export interface CliDeps {
