@@ -2,6 +2,12 @@
 
 Each section is the change list of one release. The release workflow uses the section of the released version as the GitHub release notes and stops the release when that section is missing.
 
+## 0.2.68 (2026-12-19)
+
+The development dependency `@types/node` moved from 22.20.7 to 22.20.8 in Dependabot pull request 14. Nothing in the published code changes, and the `undici-types` range of `@types/node` stays `~6.21.0`.
+
+- The README example, its date and the verify command name 0.2.68.
+
 ## 0.2.67 (2026-12-16)
 
 Masking of user information that hides behind characters that the earlier rules did not read as a gap, and one exported masking function for a value that was typed in. Only the text that a report, an error or a log line shows changes. No finding code, comparison key, pass or fail result or exit code changes, because the masking changes only what is displayed, not what is compared.
