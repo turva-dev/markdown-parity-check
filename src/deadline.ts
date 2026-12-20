@@ -53,11 +53,7 @@ export function runWithDeadline(html: SourceInput, markdown: SourceInput, option
           resolve(out.report);
         }
         else if (out.runError) reject(new RunError(out.message, out.value));
-        else {
-          const e = new Error(out.message);
-          if (out.stack !== undefined) e.stack = out.stack;
-          reject(e);
-        }
+        else reject(new Error(out.message));
       });
     });
     worker.once('error', (err) => finish(() => reject(err)));

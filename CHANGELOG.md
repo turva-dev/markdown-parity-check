@@ -2,6 +2,13 @@
 
 Each section is the change list of one release. The release workflow uses the section of the released version as the GitHub release notes and stops the release when that section is missing.
 
+## 0.2.70 (2026-12-20)
+
+An unexpected error now reports its redacted message only, without stack frames. Before this release the command line printed the whole stack of an error that it did not expect, in the report and on stderr, and a stack names local file paths and internals. No finding code, comparison key, pass or fail result or exit code changes.
+
+- The unexpected-error branch of the command line reports `Unexpected error: <message>` with the message redacted as other messages are, and never the stack. The worker runner no longer sends the `stack` field of a thrown error, and the deadline wrapper no longer copies it. A new test, `test/unexpected-error.test.ts`, fails on 0.2.69 and passes now.
+- The README example, its date and the verify command name 0.2.70.
+
 ## 0.2.69 (2026-12-20)
 
 Two fixes from a verified outside review of 2026-12-20, a test cleanup and two documentation sentences. Only the text that the masking shows changes. No finding code, comparison key, pass or fail result or exit code changes.

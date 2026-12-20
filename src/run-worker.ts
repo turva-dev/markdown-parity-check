@@ -14,7 +14,7 @@ export interface WorkerInput {
 
 export type WorkerOutput =
   | { ok: true; report: ReturnType<typeof run> }
-  | { ok: false; runError: boolean; message: string; value?: string; stack?: string };
+  | { ok: false; runError: boolean; message: string; value?: string };
 
 /** The first message says the modules are loaded and the deadline may start; the second is the result. */
 export type WorkerMessage = { ready: true } | (WorkerOutput & { ready?: undefined });
@@ -32,5 +32,5 @@ try {
   reply({ ok: true, report: run(input.html, input.markdown, input.options) });
 } catch (err) {
   if (err instanceof RunError) reply({ ok: false, runError: true, message: err.message, value: err.value });
-  else reply({ ok: false, runError: false, message: (err as Error)?.message ?? String(err), stack: (err as Error)?.stack });
+  else reply({ ok: false, runError: false, message: (err as Error)?.message ?? String(err) });
 }

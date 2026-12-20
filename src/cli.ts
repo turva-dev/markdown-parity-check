@@ -559,7 +559,12 @@ export async function main(argv: string[], io: CliIo = { stdout: (s) => process.
     else if (err instanceof RunError) {
       message = err.message;
       value = err.value;
-    } else message = `Unexpected error: ${(err as Error).stack ?? String(err)}`;
+    } else {
+      // Only the message of an unexpected error is reported, never its stack: frames name local paths and
+      // internals, and a message may carry a secret, so it goes through the same redaction as other messages.
+      const text = err instanceof Error ? err.message : String(err);
+      message = `Unexpected error: ${redactText(text)}`;
+    }
     report = errorReport(options, html?.meta ?? null, markdown?.meta ?? null, message, value);
     try {
       emit(report, args, io);
