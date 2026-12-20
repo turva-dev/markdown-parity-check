@@ -1539,12 +1539,15 @@ export function maskUrl(url: string): string {
 /** The masked form of a text whose bare user information (user:secret@host.example/p) only shows once the listed invisible
  * characters are taken out, or null when taking them out reveals nothing the written text does not show already (0.2.67,
  * K2). The host of such a text holds a character that maskBareUserinfo does not read as part of a host name, so the written
- * text was shown whole, although a reader sees "user:secret@host.example". */
+ * text was shown whole, although a reader sees "user:secret@host.example". The result is the full masked form of the text
+ * without the invisible characters, so a query value and a fragment are masked as for the same text written without them
+ * (0.2.69, M2). No recursion: the text handed to maskUrl holds none of the listed characters, so this function returns
+ * null for it at once. */
 function bareBehindInvisible(text: string): string | null {
   const listed = text.replace(INVISIBLE_LISTED, '');
   if (listed === text) return null;
   const bare = maskBareUserinfo(listed);
-  return bare !== listed && maskBareUserinfo(text) === text ? bare : null;
+  return bare !== listed && maskBareUserinfo(text) === text ? maskUrl(listed) : null;
 }
 
 /** Whether the URL parser finds a user name or a password in a target, read against an https base when it has no scheme. */

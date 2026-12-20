@@ -11,7 +11,7 @@ import { fetchUrl, FetchError, validateUrl, type FetchOptions, type FetchResult 
 import { renderJson, renderText } from './report.js';
 import { runWithDeadline } from './deadline.js';
 import { errorReport, RunError, type Report, type RunOptions, type SourceInput } from './run.js';
-import { maskEnteredValue, maskUrl, movedUserinfoMask, redactText } from './normalize.js';
+import { maskEnteredValue, maskUrl, movedUserinfoMask, redactText, stripControlChars } from './normalize.js';
 import { TOOL_NAME, TOOL_VERSION } from './version.js';
 
 export const HELP = `${TOOL_NAME} ${TOOL_VERSION}
@@ -165,7 +165,9 @@ function echoValue(value: string): string {
  * address is, with a marker after it, because the masked text is no longer the name of the file. */
 function echoPath(value: string): string {
   if (/@|:\/\/|[?#][\s\S]*=/.test(value)) return `${maskOption(value)} [name masked]`;
-  const shown = oneLineText(value);
+  // Control characters go first: a name is shown as written otherwise, and the stderr line must not replay an escape
+  // sequence or a bidi control at the terminal (0.2.69, M1). '#', '?', '/' and names such as q#a.txt stay as they are.
+  const shown = oneLineText(stripControlChars(value));
   echoedPaths.add(shown);
   return shown;
 }

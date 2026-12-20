@@ -2,6 +2,16 @@
 
 Each section is the change list of one release. The release workflow uses the section of the released version as the GitHub release notes and stops the release when that section is missing.
 
+## 0.2.69 (2026-12-20)
+
+Two fixes from a verified outside review of 2026-12-20, a test cleanup and two documentation sentences. Only the text that the masking shows changes. No finding code, comparison key, pass or fail result or exit code changes.
+
+- A scheme-less `user:password@host.example/p?tok=value#tok=value` whose host holds one of the listed invisible characters, such as U+200B, was shown with its query value and fragment, although the user information was masked. It is now shown as the same text written without the invisible character: `user:***@host.example/p?tok=***`, with the fragment left out. `maskUrl` and `maskEnteredValue` both read it this way. New tests in `test/antigravity-2026-12-20.test.ts` fail on 0.2.68 and pass now.
+- The file name that an error or the line `Report written to` repeats on stderr no longer carries control characters. An escape character, a bidi control, a C1 control, a tag character or a vertical tab in a `--html-file`, `--markdown-file` or `--output` name was replayed at the terminal, because the name is shown as written. The same characters are removed from report text since 0.2.16. A name such as `q#a.txt` is still shown whole. New tests in the same file fail on 0.2.68 and pass now.
+- `test/masking-end-to-end.test.ts` writes its `--output` files under its own temporary folder, so a run leaves no file in the repository.
+- docs/masking.md says that a scheme-less target whose host name holds a character that is not a letter, a digit, a hyphen or a dot, such as a Unicode space, a lone surrogate, a spacing mark or ASCII punctuation, is shown as written in a link target and in report text, and that a value typed on the command line is masked. docs/masking.md and the README say that a file name with a question mark is shown in its masked query form, `miss?tok.html=***`, in the JSON `summary.error`.
+- The README example, its date and the verify command name 0.2.69.
+
 ## 0.2.68 (2026-12-19)
 
 The development dependency `@types/node` moved from 22.20.7 to 22.20.8 in Dependabot pull request 14. Nothing in the published code changes, and the `undici-types` range of `@types/node` stays `~6.21.0`.

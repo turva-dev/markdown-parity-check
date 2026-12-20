@@ -195,7 +195,8 @@ describe('command line: no argument adds a line to stdout or stderr', () => {
     'html-profile': (v) => ['--html-file', okHtml, '--markdown-file', okMarkdown, '--html-profile', v],
     'timeout-ms': (v) => ['--html-file', okHtml, '--markdown-file', okMarkdown, '--timeout-ms', v],
     'max-bytes': (v) => ['--html-file', okHtml, '--markdown-file', okMarkdown, '--max-bytes', v],
-    output: (v) => ['--html-file', okHtml, '--markdown-file', okMarkdown, '--output', v],
+    // Under the temp folder of this test, so a relative name never leaves a file in the working directory (M8, 2026-12-20).
+    output: (v) => ['--html-file', okHtml, '--markdown-file', okMarkdown, '--output', path.join(dir, v)],
     'unknown option name': (v) => [`--x${v}`],
     'positional argument': (v) => [v],
   };

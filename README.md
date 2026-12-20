@@ -76,10 +76,10 @@ A value outside these ranges, or one that is not a plain run of digits, stops th
 
 ### Example output
 
-This is the text report for the matching fixture pair in this repository, run with version 0.2.68 on 2026-12-19 with the command in the Development section. The list of limitations at the end of the text report is omitted:
+This is the text report for the matching fixture pair in this repository, run with version 0.2.69 on 2026-12-20 with the command in the Development section. The list of limitations at the end of the text report is omitted:
 
 ```text
-markdown-parity-check 0.2.68 (offline mode)
+markdown-parity-check 0.2.69 (offline mode)
 Result: PASS (0 error(s), 0 warning(s), 1 info)
 
 HTML:     test/fixtures/same/page.html (file, 1,017 bytes, base https://example.com/page)
@@ -176,7 +176,7 @@ The tool still reads some shapes differently:
 
 The masking is a display safeguard. Reports mask URL query values and fragments and remove the user name and password of an address with a scheme, such as `https://user:password@host/`. Excerpts may still contain private page content, so review a report before you share it. The masking reads text by its shape and not by its meaning, so prose that reads as user information is masked too, and some shapes that text alone cannot tell from ordinary text are shown on purpose, such as a password that starts with `/` or a space right after the colon of the user information. It changes what a report shows and never what is compared, and a number difference inside a masked part still gives the number finding, with the values left out. [docs/masking.md](https://github.com/turva-dev/markdown-parity-check/blob/main/docs/masking.md) lists what is masked and what is shown, shape by shape.
 
-In both formats the control characters other than tab, line feed and carriage return, the Unicode bidirectional controls, U+200E, U+200F, U+061C, U+2028, U+2029 and the tag characters are removed from report text. The text report shows a line feed or a carriage return inside a string from a page or an argument as `\n` or `\r`.
+In both formats the control characters other than tab, line feed and carriage return, the Unicode bidirectional controls, U+200E, U+200F, U+061C, U+2028, U+2029 and the tag characters are removed from report text. The text report shows a line feed or a carriage return inside a string from a page or an argument as `\n` or `\r`. In the JSON `summary.error`, a file name with a question mark, such as `miss?tok.html`, is shown in its masked query form, `miss?tok.html=***`, while stderr shows the name as written.
 
 A link target longer than 8192 UTF-16 code units stops the run with exit code 2 and an error that names the limit and does not repeat the target, because the comparison handles a target once for every link, block or reference that touches it, so the time grew with the length of the target times that count. The limit applies to the target as the page or the Markdown wrote it, before any resolution. The link targets and link texts of one document, every link counted, stop the run in the same way when together they pass 64 Mi characters, the constant `MAX_LINK_TARGET_TOTAL` in the source, because the comparison keeps the targets of each block together and a short Markdown can reference one long target thousands of times.
 
@@ -294,12 +294,12 @@ After CI passes on the main branch, `.github/workflows/release.yml` packs the ta
 GitHub Actions publishes every version from 0.1.2 on with npm trusted publishing, and each one carries a provenance attestation. To check one, install it in an empty directory and ask npm to verify the signatures, with the version you want to check:
 
 ```sh
-mkdir verify-mpc && cd verify-mpc && npm init -y && npm install markdown-parity-check@0.2.68 --ignore-scripts && npm audit signatures
+mkdir verify-mpc && cd verify-mpc && npm init -y && npm install markdown-parity-check@0.2.69 --ignore-scripts && npm audit signatures
 ```
 
 `npm audit signatures` checks the registry signature and the provenance attestation of each installed package that has one. The attestation of this package names three things to compare with what you expect: the repository, the workflow file `.github/workflows/release.yml` and the commit that produced the tarball. The npm version page shows them under Provenance. GitHub Actions built versions up to and including 0.2.43 in `github.com/erekola/markdown-parity-check`, before the repository moved to the turva-dev organization on 2026-11-25, and every later release in `github.com/turva-dev/markdown-parity-check`.
 
-Tag `v0.2.68` must point at that same commit, and `gh api repos/turva-dev/markdown-parity-check/commits/v0.2.68 --jq .sha` prints it. A mismatch is a reason not to use that version. Provenance proves which workflow built a release and from which commit. It does not prove that the code is safe, so reading the source and the dependencies stays your job.
+Tag `v0.2.69` must point at that same commit, and `gh api repos/turva-dev/markdown-parity-check/commits/v0.2.69 --jq .sha` prints it. A mismatch is a reason not to use that version. Provenance proves which workflow built a release and from which commit. It does not prove that the code is safe, so reading the source and the dependencies stays your job.
 
 ## Security
 
