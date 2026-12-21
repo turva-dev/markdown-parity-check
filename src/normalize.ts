@@ -1175,8 +1175,12 @@ function isBareHostText(t: string, from: number, to: number): boolean {
  * is a display aid and is never part of a comparison key.
  */
 const BARE_RUN = /[^\s<>]+/gu;
+// A link target is read as a whole (docs/masking.md), so in a target only white space ends a run: user:>secret@host.example/p
+// was cut at the > and shown as written (0.2.71, Strix deep run 2026-12-21). Report text keeps BARE_RUN, whose word ends at
+// < and > as docs/masking.md says.
+const TARGET_RUN = /[^\s]+/gu;
 
-export function findBareUserinfoSpans(source: string): UserinfoSpan[] {
+export function findBareUserinfoSpans(source: string, wholeTarget = false): UserinfoSpan[] {
   const spans: UserinfoSpan[] = [];
   // A tab right after the colon belongs to the user information, as it does after "://" (the other white space ends
   // the run). The tab is read as a letter, which keeps every position, so the spans index the source text.
@@ -1184,7 +1188,8 @@ export function findBareUserinfoSpans(source: string): UserinfoSpan[] {
   // Tokens end at white space and at < and > only (0.2.50, F46 of the outside review of 2026-12-05): a quote or a parenthesis
   // inside the user information, as in user:Super'secret@host.example/p, is part of the password and not the end of the
   // run. The shared RUN, which ends at the quotes and the parentheses, stays as it is for urlStart.
-  const runs = new RegExp(BARE_RUN.source, BARE_RUN.flags);
+  const pattern = wholeTarget ? TARGET_RUN : BARE_RUN;
+  const runs = new RegExp(pattern.source, pattern.flags);
   for (let run = runs.exec(text); run !== null; run = runs.exec(text)) {
     const s = run.index;
     const e = s + run[0].length;
@@ -1253,18 +1258,18 @@ function queryHoldsValue(text: string, from: number, e: number): boolean {
  * "user:pass<tab>secret@host.example#a=b" has no run that the scan of the written text can read (0.2.59, n55). The text
  * without them is read when the written text shows nothing to mask, and what it hides is shown without them. */
 export function maskBareTarget(target: string): string {
-  const direct = maskBareUserinfo(target);
+  const direct = maskBareUserinfo(target, true);
   if (direct !== target || !/[\t\n\r]/.test(target)) return direct;
   const stripped = target.replace(/[\t\n\r]/g, '');
-  const viaStripped = maskBareUserinfo(stripped);
+  const viaStripped = maskBareUserinfo(stripped, true);
   return viaStripped !== stripped ? viaStripped : direct;
 }
 
 /** Masks the user information of every "label:name@host/path" that findBareUserinfoSpans finds, and leaves the label,
  * the host and the rest as they are: user:secret@host.example/p?x=1 reads user:***@host.example/p?x=1. Display only. */
-export function maskBareUserinfo(text: string): string {
+export function maskBareUserinfo(text: string, wholeTarget = false): string {
   if (!text.includes('@')) return text;
-  const spans = findBareUserinfoSpans(text);
+  const spans = findBareUserinfoSpans(text, wholeTarget);
   if (spans.length === 0) return text;
   let out = '';
   let pos = 0;

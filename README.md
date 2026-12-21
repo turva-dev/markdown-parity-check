@@ -76,10 +76,10 @@ A value outside these ranges, or one that is not a plain run of digits, stops th
 
 ### Example output
 
-This is the text report for the matching fixture pair in this repository, run with version 0.2.70 on 2026-12-20 with the command in the Development section. The list of limitations at the end of the text report is omitted:
+This is the text report for the matching fixture pair in this repository, run with version 0.2.71 on 2026-12-21 with the command in the Development section. The list of limitations at the end of the text report is omitted:
 
 ```text
-markdown-parity-check 0.2.70 (offline mode)
+markdown-parity-check 0.2.71 (offline mode)
 Result: PASS (0 error(s), 0 warning(s), 1 info)
 
 HTML:     test/fixtures/same/page.html (file, 1,017 bytes, base https://example.com/page)
@@ -156,7 +156,7 @@ In a code block, `<br>` is a line break. A code block whose two sides become equ
 
 In URL mode the delivery of the Markdown is checked before anything is compared. An HTTP error or an HTML page in place of Markdown fails the check, and nothing is compared. A Markdown response labelled `text/plain` is a warning, and any content type except `text/markdown`, `text/x-markdown` and `text/plain`, a missing one included, is an error. A comment, an XML declaration, another declaration or an end tag that a browser ignores before the doctype does not hide an HTML page from this check. Comments end where HTML ends them, so `<!-->`, `<!--->` and `--!>` close one. A response counts as an HTML page here when its Content-Type is `text/html` or `application/xhtml+xml`, or when it starts with `<!doctype html` or `<html`. The white space between `<!doctype` and `html` may be any or none, and `<html/lang="en">` counts as an html tag. A fragment that starts with `<body>` or another tag is compared as Markdown, and its raw HTML gives an information finding. If the HTML request itself returns an HTTP error, the run ends with exit code 2.
 
-A response whose Content-Type header names `text/html` or `application/xhtml+xml` is decoded by its byte order mark first, then by the charset of that header, then by a meta charset declaration in its first 1024 bytes, and as UTF-8 when none of them names a known encoding. The parameters of that header are read as a browser reads them: the first `charset` parameter counts, and text inside the quoted value of another parameter is not a parameter. The choice follows the type of the response, not the request. Any other response, a Markdown response or an HTML page sent with another type or with no Content-Type header included, is decoded by the charset of its header or as UTF-8, and its byte order mark and meta declaration do not choose the encoding.
+A response whose Content-Type header names `text/html` or `application/xhtml+xml` is decoded by its byte order mark first, then by the charset of that header, then by a meta charset declaration in its first 1024 bytes, and as UTF-8 when none of them names a known encoding. The parameters of that header are split as a browser splits them, so text inside the quoted value of another parameter is not a parameter. The first `charset` parameter that holds a value counts, and an empty one is passed over. The choice follows the type of the response, not the request. Any other response, a Markdown response or an HTML page sent with another type or with no Content-Type header included, is decoded by the charset of its header or as UTF-8, and its byte order mark and meta declaration do not choose the encoding.
 
 ### Limits of the method
 
@@ -294,12 +294,12 @@ After CI passes on the main branch, `.github/workflows/release.yml` packs the ta
 GitHub Actions publishes every version from 0.1.2 on with npm trusted publishing, and each one carries a provenance attestation. To check one, install it in an empty directory and ask npm to verify the signatures, with the version you want to check:
 
 ```sh
-mkdir verify-mpc && cd verify-mpc && npm init -y && npm install markdown-parity-check@0.2.70 --ignore-scripts && npm audit signatures
+mkdir verify-mpc && cd verify-mpc && npm init -y && npm install markdown-parity-check@0.2.71 --ignore-scripts && npm audit signatures
 ```
 
 `npm audit signatures` checks the registry signature and the provenance attestation of each installed package that has one. The attestation of this package names three things to compare with what you expect: the repository, the workflow file `.github/workflows/release.yml` and the commit that produced the tarball. The npm version page shows them under Provenance. GitHub Actions built versions up to and including 0.2.43 in `github.com/erekola/markdown-parity-check`, before the repository moved to the turva-dev organization on 2026-11-25, and every later release in `github.com/turva-dev/markdown-parity-check`.
 
-Tag `v0.2.70` must point at that same commit, and `gh api repos/turva-dev/markdown-parity-check/commits/v0.2.70 --jq .sha` prints it. A mismatch is a reason not to use that version. Provenance proves which workflow built a release and from which commit. It does not prove that the code is safe, so reading the source and the dependencies stays your job.
+Tag `v0.2.71` must point at that same commit, and `gh api repos/turva-dev/markdown-parity-check/commits/v0.2.71 --jq .sha` prints it. A mismatch is a reason not to use that version. Provenance proves which workflow built a release and from which commit. It does not prove that the code is safe, so reading the source and the dependencies stays your job.
 
 ## Security
 

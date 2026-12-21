@@ -2,6 +2,19 @@
 
 Each section is the change list of one release. The release workflow uses the section of the released version as the GitHub release notes and stops the release when that section is missing.
 
+## 0.2.71 (2026-12-21)
+
+Fixes for four findings of an AI penetration test run against this repository on 2026-12-21. The masking fix changes only what a report shows. The two charset fixes change how a response with an unusual charset declaration is decoded, so the result for such a response can differ from 0.2.70.
+
+- A scheme-less link target whose password holds a `<` or a `>`, as in `user:>secret@host.example/p`, is now masked as `user:***@host.example/p`. The scan cut such a target at the angle bracket and showed it as written, although docs/masking.md says a link target is read as a whole. Report text still ends a word at `<` and `>`, as docs/masking.md says.
+- `--html-file` and `--markdown-file` now open the file once, check the opened file and read it. Before this release the check and the read were two calls on the path, so the path could be swapped for a named pipe between them and the read blocked past `--timeout-ms`. Where the platform has `O_NONBLOCK`, the open does not wait for a writer.
+- A response body sent in very many small chunks was kept as one Buffer object per chunk, so a 5 MiB body sent one byte at a time grew the process to over 2 GB of resident memory under `--max-bytes`. Every 1024 chunks are now joined into one.
+- The charset of a `Content-Type` header is stripped of ASCII white space only. `trim()` also removed U+00A0, so `charset=<U+00A0>windows-1251` was read as windows-1251, a label the encoding standard does not recognise with that character in front.
+- In the prescan for a meta charset, `<!-->` and `<!--->` now end a comment at once, as in the HTML standard. Up to 0.2.70 a comment that began this way continued past its end and hid a `<meta charset>` that followed it.
+- The README now says that the first `charset` parameter that holds a value counts and an empty one is passed over, which is what the code does. It said that the first `charset` parameter counts.
+- A new test, `test/strix-1221.test.ts`, covers the masking, the two charset cases and a body sent in 5000 one-byte writes.
+- The README example, its date and the verify command name 0.2.71.
+
 ## 0.2.70 (2026-12-20)
 
 An unexpected error now reports its redacted message only, without stack frames. Before this release the command line printed the whole stack of an error that it did not expect, in the report and on stderr, and a stack names local file paths and internals. No finding code, comparison key, pass or fail result or exit code changes.

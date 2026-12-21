@@ -412,10 +412,30 @@ function readFileInput(file: string, base: string | null): SourceInput {
     throw new CliError(`Cannot read ${echoPath(file)}: ${errnoText(err)}`);
   }
   if (!regular) throw new CliError(`Cannot read ${echoPath(file)}: not a regular file`);
+  // The check above and the read were two calls on the path, so the path could be swapped for a named pipe between them
+  // and the read blocked past --timeout-ms (0.2.71, Strix deep run 2026-12-21). The file is now opened once, without
+  // waiting for a writer where the platform has O_NONBLOCK, and the opened descriptor is checked again and read.
+  let fd: number;
   try {
-    body = fs.readFileSync(file, 'utf8');
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
   } catch (err) {
     throw new CliError(`Cannot read ${echoPath(file)}: ${errnoText(err)}`);
+  }
+  try {
+    let opened: boolean;
+    try {
+      opened = fs.fstatSync(fd).isFile();
+    } catch (err) {
+      throw new CliError(`Cannot read ${echoPath(file)}: ${errnoText(err)}`);
+    }
+    if (!opened) throw new CliError(`Cannot read ${echoPath(file)}: not a regular file`);
+    try {
+      body = fs.readFileSync(fd, 'utf8');
+    } catch (err) {
+      throw new CliError(`Cannot read ${echoPath(file)}: ${errnoText(err)}`);
+    }
+  } finally {
+    fs.closeSync(fd);
   }
   if (body.charCodeAt(0) === 0xfeff) body = body.slice(1);
   // movedUserinfoMask first: maskUrl showed https://CORP\erik:secret@host/dir/ as https://corp/erik:secret@host/dir/ (n6).

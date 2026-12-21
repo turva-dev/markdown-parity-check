@@ -157,7 +157,9 @@ function headerCharset(contentType: string | null): string | null {
       i = semi < 0 ? -1 : semi;
     } else {
       const semi = s.indexOf(';', j);
-      value = (semi < 0 ? s.slice(j) : s.slice(j, semi)).trim();
+      // ASCII white space only, as the MIME parser and the encoding lookup strip it: trim() also removed U+00A0, so
+      // charset=<U+00A0>windows-1251 was read as windows-1251 where a browser finds no encoding (0.2.71, Strix deep run 2026-12-21).
+      value = (semi < 0 ? s.slice(j) : s.slice(j, semi)).replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '');
       i = semi < 0 ? -1 : semi;
     }
     if (name === 'charset' && value !== '') return value.toLowerCase();
@@ -169,7 +171,10 @@ function headerCharset(contentType: string | null): string | null {
  * comment is skipped, and a declared UTF-16 is read as UTF-8, because a page that can be read this far as ASCII is not
  * UTF-16. */
 function metaCharset(buf: Buffer): string | null {
-  const head = buf.subarray(0, 1024).toString('latin1').replace(/<!--[\s\S]*?(?:-->|$)/g, '');
+  // A comment ends at the first > that two hyphens precede, and the two may be those of its own <!--, as in the prescan of
+  // the HTML standard: <!--> and <!---> are whole comments. Up to 0.2.70 they ran on and hid a meta charset after them
+  // (Strix deep run 2026-12-21).
+  const head = buf.subarray(0, 1024).toString('latin1').replace(/<!--(?:>|->|[\s\S]*?(?:-->|$))/g, '');
   const start = /<meta(?=[\s/>])/gi;
   for (let s = start.exec(head); s !== null; s = start.exec(head)) {
     const { attrs, end } = metaAttributes(head, s.index + s[0].length);
@@ -385,6 +390,10 @@ function requestOnce(url: URL, address: { address: string; family: 4 | 6 }, opti
       (res) => {
         const chunks: Buffer[] = [];
         let bytes = 0;
+        // Raw chunks since the last join. Memory grew with the number of chunks and not with their bytes: a 5 MiB body
+        // sent in one-byte chunks held about five million Buffer objects, over 2 GB, under --max-bytes (0.2.71, Strix
+        // deep run 2026-12-21). Every 1024 raw chunks are joined into one, so each byte is copied once more at most.
+        let pending = 0;
         let done = false;
         let stream: Readable = res;
         let dec: ReturnType<typeof decompressor>;
@@ -435,6 +444,10 @@ function requestOnce(url: URL, address: { address: string; family: 4 | 6 }, opti
             return;
           }
           chunks.push(chunk);
+          if (++pending === 1024) {
+            chunks.push(Buffer.concat(chunks.splice(chunks.length - 1024)));
+            pending = 0;
+          }
         });
         stream.on('end', () => finish(null));
         stream.on('error', (err) => finish(new FetchError('network', url.href, err.message)));
