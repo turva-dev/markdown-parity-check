@@ -2,6 +2,14 @@
 
 Each section is the change list of one release. The release workflow uses the section of the released version as the GitHub release notes and stops the release when that section is missing.
 
+## 0.2.72 (2026-12-23)
+
+The lockfile moves `domutils` from 4.0.2 to 4.1.2 and `dom-serializer` from 3.1.1 to 3.2.0. It also adds `entities` 9.0.0, which `dom-serializer` 3.2.0 requires. `domutils` 4.1.0 fixed six advisories dated 2026-12-22: GHSA-42h4-gpjh-8xhf, GHSA-67qx-9g9r-35qr, GHSA-qx47-vpjg-465w, GHSA-f3vc-4w2g-4762, GHSA-5pwf-qwq7-cwxj and GHSA-pvqx-4ghw-x6gp. It takes a very wide or very deeply nested document to trigger any of them. Two dependencies of this package, `css-select` and `htmlparser2`, use `domutils`. In the published code, only the version number changes.
+
+- A new install of 0.2.71 or 0.2.72 gets the fixed version, because the version ranges allow it. A project whose own lockfile still holds `domutils` 4.0.2 gets it with `npm update domutils` or `npm audit fix`.
+- A test page of 273 KB with 40,000 elements side by side, all of them outside a `<body>` element, took more than two seconds to read with 4.0.2 and about 30 to 50 milliseconds with 4.1.2. With the same elements inside `<body>`, both versions took less than 50 milliseconds.
+- The README example and the verify command now name 0.2.72, and the example has a new date.
+
 ## 0.2.71 (2026-12-21)
 
 Fixes for four findings of an AI penetration test run against this repository on 2026-12-21. The masking fix changes only what a report shows. The two charset fixes change how a response with an unusual charset declaration is decoded, so the result for such a response can differ from 0.2.70.
