@@ -2,6 +2,12 @@
 
 Each section is the change list of one release. The release workflow uses the section of the released version as the GitHub release notes and stops the release when that section is missing.
 
+## 0.2.74 (2026-12-25)
+
+The lockfile moves the development dependency `typescript` from 7.0.2 to 7.1.2, as Dependabot pull request 15 proposed. In the published code, only the version number changes.
+
+- The README example and the verify command name 0.2.74.
+
 ## 0.2.73 (2026-12-25)
 
 Two changes to what the tool prints. No finding code, severity, direction, count, pass or fail result or exit code differs from 0.2.72.
