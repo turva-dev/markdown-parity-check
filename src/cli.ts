@@ -35,7 +35,7 @@ Options:
   --selector <css>        CSS selector for the HTML main content (default: main, article, [role=main], then body).
   --front-matter keep|strip
                           Markdown front matter. keep (default) removes nothing and warns when the document
-                          starts with a YAML-looking fenced block; strip removes that leading block.
+                          starts with a YAML-looking fenced block. strip removes that leading block.
   --format text|json      Report format (default: text).
   --output <path>         Write the report to a file instead of stdout. Refuses to overwrite an input file.
   --timeout-ms <n>        Timeout in milliseconds for each fetch and for the parse-and-compare step
@@ -50,7 +50,7 @@ Exit codes:
   1  comparison completed, rejecting content or delivery differences found
   2  input, fetch, parse or report error prevented a reliable comparison
 
-Only http(s) URLs to public addresses are fetched; loopback, private, link-local and other non-public
+Only http(s) URLs to public addresses are fetched. Loopback, private, link-local and other non-public
 addresses are refused, also behind DNS and redirects. No JavaScript is executed. Exit 0 does not prove
 semantic equivalence.
 `;
@@ -215,12 +215,12 @@ function errnoText(err: unknown): string {
 function argumentError(err: Error & { code?: string }): string {
   if (err.code === 'ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL') {
     const m = /^Unexpected argument '([\s\S]*)'\. This command does not take positional arguments/.exec(err.message);
-    return m ? `Unexpected argument '${echoValue(m[1]!)}'. This command does not take positional arguments` : 'Unexpected argument; its value is not shown.';
+    return m ? `Unexpected argument '${echoValue(m[1]!)}'. This command does not take positional arguments` : 'Unexpected argument. Its value is not shown.';
   }
   if (err.code === 'ERR_PARSE_ARGS_UNKNOWN_OPTION') {
     // The name of an unknown option is the argument as it was typed, so it is masked like a value.
     const m = /^Unknown option '([\s\S]*)'$/.exec(err.message);
-    return m ? `Unknown option '${echoValue(m[1]!)}'` : 'Unknown option; its name is not shown.';
+    return m ? `Unknown option '${echoValue(m[1]!)}'` : 'Unknown option. Its name is not shown.';
   }
   return err.message;
 }
@@ -312,7 +312,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
   if (!urlMode && !fileMode) throw new CliError('Missing input. Give --url <url>, or --html-file <path> with --markdown-file <path>. See --help.');
   if (urlMode) {
     if (args.url === undefined) throw new CliError('--markdown-url requires --url.');
-    if (args.baseUrl !== undefined) throw new CliError('--base-url applies to the offline mode only; in URL mode links resolve against the fetched URLs.');
+    if (args.baseUrl !== undefined) throw new CliError('--base-url applies to the offline mode only. In URL mode links resolve against the fetched URLs.');
     validateUrl(args.url);
     if (args.markdownUrl !== undefined) validateUrl(args.markdownUrl);
   } else {
@@ -560,7 +560,7 @@ export async function main(argv: string[], io: CliIo = { stdout: (s) => process.
     if (args.url !== undefined) {
       html = await fetchInput(args.url, 'text/html', args, fetchFn);
       if (html.meta.status !== undefined && html.meta.status >= 400) {
-        throw new CliError(`The HTML request returned HTTP ${html.meta.status}; there is no page to compare.`);
+        throw new CliError(`The HTML request returned HTTP ${html.meta.status}. There is no page to compare.`);
       }
       markdown = await fetchInput(args.markdownUrl ?? args.url, 'text/markdown', args, fetchFn);
     } else {

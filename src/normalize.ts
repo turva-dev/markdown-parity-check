@@ -1496,7 +1496,7 @@ export const MAX_LINK_TARGET_CHARS = 8192;
 /** A link target is longer than MAX_LINK_TARGET_CHARS. It names the length and never repeats the target. */
 export class LinkTargetError extends Error {
   constructor(readonly length: number) {
-    super(`A link target is ${length} characters long, more than the limit of ${MAX_LINK_TARGET_CHARS}; the comparison was not run.`);
+    super(`A link target is ${length} characters long, more than the limit of ${MAX_LINK_TARGET_CHARS}. The comparison was not run.`);
     this.name = 'LinkTargetError';
   }
 }

@@ -582,7 +582,7 @@ function listOrdinals(ctx: Ctx, ol: Element): Map<Element, number> {
   // so the later numbers are never compared. Up to 0.2.15 that was silent; listInfo above now also leaves every
   // item's ordinal out, not only the ones already undefined (0.2.16, found by an outside review 2026-09-28).
   if (reversed && items.length > 0) {
-    ctx.issues.push({ code: 'EXTRACTION_LIST_REVERSED_NOT_COMPARED', severity: 'info', message: 'This list is reversed; its numbering is not compared, because Markdown has no reversed list to compare it against.', line: lineOf(ctx, ol) });
+    ctx.issues.push({ code: 'EXTRACTION_LIST_REVERSED_NOT_COMPARED', severity: 'info', message: 'This list is reversed. Its numbering is not compared, because Markdown has no reversed list to compare it against.', line: lineOf(ctx, ol) });
   }
   ctx.ordinals.set(ol, out);
   return out;
@@ -934,7 +934,7 @@ function handleTable(ctx: Ctx, table: Element): void {
   // caption above is unaffected and stays compared either way.
   const spanned = rows.some((tr) => tr.children.some((c) => c instanceof Element && (c.name === 'td' || c.name === 'th') && !isSkipped(c, ctx.root, ctx.profile) && hasSpan(c)));
   if (spanned) {
-    ctx.issues.push({ code: 'EXTRACTION_TABLE_SPAN_NOT_COMPARED', severity: 'info', message: 'A table cell carries a rowspan or colspan attribute; a plain row/column reading cannot place its value reliably, so the table body was not compared.', line: lineOf(ctx, table) });
+    ctx.issues.push({ code: 'EXTRACTION_TABLE_SPAN_NOT_COMPARED', severity: 'info', message: 'A table cell carries a rowspan or colspan attribute. A plain row/column reading cannot place its value reliably, so the table body was not compared.', line: lineOf(ctx, table) });
   }
   const cells: string[][] = [];
   const cellsShown: string[][] = [];
@@ -1019,7 +1019,7 @@ function pickRoot(doc: Document, selector: string | undefined, notes: string[], 
     // The selector is read as an address before it is cut to 120 characters (0.2.47): a cut that fell inside a password
     // left a part of it with no at sign to recognize, and a selector that was written without a scheme showed whole.
     const shown = capValue(redactText(selectorValue(selector)));
-    if (matches.length > 1) notes.push(`Selector "${shown}" matched ${matches.length} elements; the first in document order was used.`);
+    if (matches.length > 1) notes.push(`Selector "${shown}" matched ${matches.length} elements. The first in document order was used.`);
     return { root: matches[0] as Element, strategy: `selector:${shown}`, confidence: 'high' };
   }
   // A candidate the page hides is not its main content. Up to 0.2.12 the first candidate was taken as it was, so a
@@ -1043,16 +1043,16 @@ function pickRoot(doc: Document, selector: string | undefined, notes: string[], 
         return true;
       });
       if (outer.length > 1) {
-        issues.push({ code: 'EXTRACTION_MULTIPLE_ROOTS', severity: 'warning', message: `${outer.length} visible ${shownTag} elements that do not contain one another were found; only the first in document order was compared. Use --selector to choose the content.` });
+        issues.push({ code: 'EXTRACTION_MULTIPLE_ROOTS', severity: 'warning', message: `${outer.length} visible ${shownTag} elements that do not contain one another were found. Only the first in document order was compared. Use --selector to choose the content.` });
       } else if (visible.length > 1) {
-        notes.push(`${visible.length} ${shownTag} elements found, nested inside the first; the first was used.`);
+        notes.push(`${visible.length} ${shownTag} elements found, nested inside the first. The first was used.`);
       }
       return { root: outer[0] as Element, strategy: tag, confidence: 'high' };
     }
   }
   const body = selectOne('body', doc.children) as AnyNode | null;
   if (body instanceof Element) {
-    notes.push('No eligible visible main-content element was found; fell back to <body> with lower extraction confidence.');
+    notes.push('No eligible visible main-content element was found. The extraction fell back to <body> with lower confidence.');
     return { root: body, strategy: 'body-fallback', confidence: 'low' };
   }
   throw new HtmlExtractError('Document has no <body> element.');
@@ -1063,7 +1063,7 @@ function pickRoot(doc: Document, selector: string | undefined, notes: string[], 
 export class HtmlDepthError extends HtmlExtractError {
   /** `atLeast`: the parse stopped at this depth (ParseDepthStop), so the document is nested this deep or deeper. */
   constructor(readonly depth: number, readonly limit: number, readonly atLeast = false) {
-    super(`HTML nesting depth ${depth} exceeds the limit of ${limit} levels; ${atLeast ? 'the parse stopped at that depth and ' : ''}the comparison was not run.`);
+    super(`HTML nesting depth ${depth} exceeds the limit of ${limit} levels. ${atLeast ? 'The parse stopped at that depth and the' : 'The'} comparison was not run.`);
   }
 }
 
@@ -1158,7 +1158,7 @@ export function extractHtml(source: string, options: HtmlExtractOptions = {}): E
     const c = source.charCodeAt(i);
     if (c === 10 || (c === 13 && source.charCodeAt(i + 1) !== 10)) lineStarts.push(i + 1);
   }
-  if (profile === 'starlight') notes.push('Starlight profile: all associated tab panels are compared, including inactive panels; Expressive Code line boundaries and aside titles are retained.');
+  if (profile === 'starlight') notes.push('Starlight profile: all associated tab panels are compared, including inactive panels. Expressive Code line boundaries and aside titles are retained.');
   const ctx: Ctx = { profile, base, source, lineStarts, blocks: [], notes, root, listBase: 0, ordinals: new Map(), segments: new Map(), paths: new Map(), fosterOfHidden: new Map(), hiddenParts: new Set(), issues, heldPrefixEnd: options.fragment ? (options.heldPrefixEnd ?? 0) : 0 };
   // A selector that picks a heading, list item, table or pre keeps that block type, so the root goes
   // through handleBlock. Every other root is read as a container, a list included. Since 0.2.51 (F30 of the outside

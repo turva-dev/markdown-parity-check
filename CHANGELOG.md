@@ -2,6 +2,16 @@
 
 Each section is the change list of one release. The release workflow uses the section of the released version as the GitHub release notes and stops the release when that section is missing.
 
+## 0.2.73 (2026-12-25)
+
+Two changes to what the tool prints. No finding code, severity, direction, count, pass or fail result or exit code differs from 0.2.72.
+
+- The value of a delivery finding is now in `after`. The codes `DELIVERY_HTTP_ERROR`, `DELIVERY_MARKDOWN_IS_HTML`, `DELIVERY_CONTENT_TYPE_PLAIN` and `DELIVERY_UNEXPECTED_CONTENT_TYPE` describe the Markdown response, and their value is its HTTP status or its `Content-Type`. Up to 0.2.72 that value was in `before`, which holds the HTML side in every other finding, so a report printed `before: 404` as if the HTML request had returned the 404. A script that reads `before` of one of these findings has to read `after` from this version on.
+- In 37 places, a text that the tool prints joined two sentences with a semicolon: in messages, notes, errors, one of the limitations, the extraction line and twice in the help. In each of these places the first sentence now ends with a full stop, as in `HTML main content is empty (strategy main). There is nothing to compare.` A script that matches one of these texts needs the new wording.
+- The README says that `before` is the value on the HTML side and `after` the value on the Markdown side.
+- A new test, `test/review-1225.test.ts`, runs the tool to produce most of the changed sentences, reads the rest from the sources and checks the side of the four delivery findings. All of its cases fail on 0.2.72.
+- The README example and the verify command name 0.2.73, and the example has a new date.
+
 ## 0.2.72 (2026-12-23)
 
 The lockfile moves `domutils` from 4.0.2 to 4.1.2 and `dom-serializer` from 3.1.1 to 3.2.0. It also adds `entities` 9.0.0, which `dom-serializer` 3.2.0 requires. `domutils` 4.1.0 fixed six advisories dated 2026-12-22: GHSA-42h4-gpjh-8xhf, GHSA-67qx-9g9r-35qr, GHSA-qx47-vpjg-465w, GHSA-f3vc-4w2g-4762, GHSA-5pwf-qwq7-cwxj and GHSA-pvqx-4ghw-x6gp. It takes a very wide or very deeply nested document to trigger any of them. Two dependencies of this package, `css-select` and `htmlparser2`, use `domutils`. In the published code, only the version number changes.

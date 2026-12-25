@@ -187,20 +187,20 @@ describe('the nesting depth limit', () => {
   const md = src('# T\n');
   it('stops the parse of a page nested far past the limit and says so', () => {
     const deep = src(`<main>${'<div>'.repeat(100_000)}<p>deep</p></main>`);
-    assert.throws(() => run(deep, md, { strict: false, mode: 'offline' }), (err: unknown) => err instanceof RunError && /HTML nesting depth \d+ exceeds the limit of 1024 levels; the parse stopped at that depth and the comparison was not run/.test(err.message));
+    assert.throws(() => run(deep, md, { strict: false, mode: 'offline' }), (err: unknown) => err instanceof RunError && /HTML nesting depth \d+ exceeds the limit of 1024 levels\. The parse stopped at that depth and the comparison was not run/.test(err.message));
   });
   it('stops the parse of formatting elements with different attributes nested far past the limit', () => {
     const tags = Array.from({ length: 47_000 }, (_, i) => `<b i=${i}>`).join('');
     const deep = src(`<main>${tags}<p>deep</p></main>`);
-    assert.throws(() => run(deep, md, { strict: false, mode: 'offline' }), (err: unknown) => err instanceof RunError && /HTML nesting depth \d+ exceeds the limit of 1024 levels; the parse stopped at that depth and the comparison was not run/.test(err.message));
+    assert.throws(() => run(deep, md, { strict: false, mode: 'offline' }), (err: unknown) => err instanceof RunError && /HTML nesting depth \d+ exceeds the limit of 1024 levels\. The parse stopped at that depth and the comparison was not run/.test(err.message));
   });
   it('stops the parse of blocks in formatting elements nested far past the limit', () => {
     const tags = Array.from({ length: 20_000 }, (_, i) => `<b i=${i}>a<div>`).join('');
     const deep = src(`<main>${tags}<p>deep</p></main>`);
-    assert.throws(() => run(deep, md, { strict: false, mode: 'offline' }), (err: unknown) => err instanceof RunError && /HTML nesting depth \d+ exceeds the limit of 1024 levels; the parse stopped at that depth and the comparison was not run/.test(err.message));
+    assert.throws(() => run(deep, md, { strict: false, mode: 'offline' }), (err: unknown) => err instanceof RunError && /HTML nesting depth \d+ exceeds the limit of 1024 levels\. The parse stopped at that depth and the comparison was not run/.test(err.message));
   });
   it('reads a page nested a little past the limit whole and reports its depth (control)', () => {
     const deep = src(`<main>${'<div>'.repeat(2000)}<p>deep</p>${'</div>'.repeat(2000)}</main>`);
-    assert.throws(() => run(deep, md, { strict: false, mode: 'offline' }), (err: unknown) => err instanceof RunError && /HTML nesting depth 2002 exceeds the limit of 1024 levels; the comparison was not run/.test(err.message));
+    assert.throws(() => run(deep, md, { strict: false, mode: 'offline' }), (err: unknown) => err instanceof RunError && /HTML nesting depth 2002 exceeds the limit of 1024 levels\. The comparison was not run/.test(err.message));
   });
 });

@@ -43,7 +43,7 @@ describe('a formatting element that stays open through every paragraph (0.2.55)'
     assert.equal(err.limit, 1024);
     assert.ok(err.depth > 1024);
     assert.equal(err.atLeast, true, 'the depth is a lower bound and the error says so');
-    assert.match(err.message, /the parse stopped at that depth/);
+    assert.match(err.message, /The parse stopped at that depth/);
     // The atLeast flag is what fails on 0.2.54, which read the whole page and named the exact depth. The time is a guard
     // against a return of the slow path at CI speed, with room for a slower runner: under the full local test run each
     // case takes about 0.5 s (0.2.54: about 3 s alone).

@@ -76,15 +76,15 @@ A value outside these ranges, or one that is not a plain run of digits, stops th
 
 ### Example output
 
-This is the text report for the matching fixture pair in this repository, run with version 0.2.72 on 2026-12-23 with the command in the Development section. The list of limitations at the end of the text report is omitted:
+This is the text report for the matching fixture pair in this repository, run with version 0.2.73 on 2026-12-25 with the command in the Development section. The list of limitations at the end of the text report is omitted:
 
 ```text
-markdown-parity-check 0.2.72 (offline mode)
+markdown-parity-check 0.2.73 (offline mode)
 Result: PASS (0 error(s), 0 warning(s), 1 info)
 
 HTML:     test/fixtures/same/page.html (file, 1,017 bytes, base https://example.com/page)
 Markdown: test/fixtures/same/page.md (file, 514 bytes, base https://example.com/page)
-Extraction: HTML via main (high confidence), 9 block(s); Markdown 9 block(s).
+Extraction: HTML via main (high confidence), 9 block(s). Markdown 9 block(s).
   note: Front matter (3 lines) was stripped as requested (--front-matter strip).
 Coverage: 9/9 HTML block(s) aligned (100 %), 9/9 Markdown block(s) aligned (100 %).
 
@@ -264,7 +264,7 @@ The JSON report is the `Report` type. Its top-level fields are:
 | `sources` | The metadata of the HTML and the Markdown input. For a local file, `bytes` is the size of its text without a byte order mark, counted as UTF-8, and not the size of the file on disk. |
 | `extraction` | How each side was extracted. It is `null` in an error report and in a result that failed at the delivery check, because no extraction result is reported then. |
 | `summary` | `result`, which is `pass`, `fail` or `error`, then `strict`, the counts `errors`, `warnings` and `infos`, `coverage`, which is `null` when nothing was compared, `exitCode` and, when `result` is `error`, `error` and sometimes `errorValue`. |
-| `findings` | A list of `Finding` objects, each with `code`, `severity`, `direction` and `message`, and where they apply the `html` and `markdown` locations and the `before` and `after` text. The `html` location carries the `path` of the block's element from the content container, such as `main > section > p`. A path of more than 25 elements shows its first 8 elements, the count of the elements left out in the form `(18 more)`, and its last 16. |
+| `findings` | A list of `Finding` objects, each with `code`, `severity`, `direction` and `message`, and where they apply the `html` and `markdown` locations and the `before` and `after` text. `before` is the value on the HTML side and `after` the value on the Markdown side. The `html` location carries the `path` of the block's element from the content container, such as `main > section > p`. A path of more than 25 elements shows its first 8 elements, the count of the elements left out in the form `(18 more)`, and its last 16. |
 | `limitations` | The fixed list of what the check does not cover. |
 
 When the arguments fail validation, the command builds the error report from the raw arguments. It records `mode` as `url` when `--url` is present and `summary.strict` as true when `--strict` is, counting each only where it is an option: not as the value of the option before it, as in `--selector --strict`, and not after a bare `--`. It prints the JSON to standard output only when the raw arguments ask for JSON. A command line with neither option is recorded as `offline` and not strict. One that gives `--markdown-url` without `--url` is recorded as `offline` too, and its `strict` still follows `--strict`.
@@ -294,12 +294,12 @@ After CI passes on the main branch, `.github/workflows/release.yml` packs the ta
 GitHub Actions publishes every version from 0.1.2 on with npm trusted publishing, and each one carries a provenance attestation. To check one, install it in an empty directory and ask npm to verify the signatures, with the version you want to check:
 
 ```sh
-mkdir verify-mpc && cd verify-mpc && npm init -y && npm install markdown-parity-check@0.2.72 --ignore-scripts && npm audit signatures
+mkdir verify-mpc && cd verify-mpc && npm init -y && npm install markdown-parity-check@0.2.73 --ignore-scripts && npm audit signatures
 ```
 
 `npm audit signatures` checks the registry signature and the provenance attestation of each installed package that has one. The attestation of this package names three things to compare with what you expect: the repository, the workflow file `.github/workflows/release.yml` and the commit that produced the tarball. The npm version page shows them under Provenance. GitHub Actions built versions up to and including 0.2.43 in `github.com/erekola/markdown-parity-check`, before the repository moved to the turva-dev organization on 2026-11-25, and every later release in `github.com/turva-dev/markdown-parity-check`.
 
-Tag `v0.2.72` must point at that same commit, and `gh api repos/turva-dev/markdown-parity-check/commits/v0.2.72 --jq .sha` prints it. A mismatch is a reason not to use that version. Provenance proves which workflow built a release and from which commit. It does not prove that the code is safe, so reading the source and the dependencies stays your job.
+Tag `v0.2.73` must point at that same commit, and `gh api repos/turva-dev/markdown-parity-check/commits/v0.2.73 --jq .sha` prints it. A mismatch is a reason not to use that version. Provenance proves which workflow built a release and from which commit. It does not prove that the code is safe, so reading the source and the dependencies stays your job.
 
 ## Security
 

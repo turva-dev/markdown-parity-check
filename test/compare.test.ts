@@ -291,7 +291,7 @@ describe('regressions from the 2026-09-10 review', () => {
     assert.deepEqual(stripped.blocks.map((b) => [b.text, b.location.line]), [['Body.', 9]]);
     assert.deepEqual(stripped.issues.map((i) => [i.code, i.severity, i.line]), [['MARKDOWN_FRONT_MATTER_STRIPPED', 'info', 1]]);
     assert.equal(extractMarkdown('Body.\n\n---\ntitle: T\n---\n').issues.length, 0);
-    assert.match(extractMarkdown('Body.\n', { frontMatter: 'strip' }).notes[0] ?? '', /nothing was stripped/);
+    assert.match(extractMarkdown('Body.\n', { frontMatter: 'strip' }).notes[0] ?? '', /Nothing was stripped/);
   });
 });
 

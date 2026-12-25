@@ -95,7 +95,7 @@ export function resolveLimits(limits: Partial<AlignmentLimits> | undefined): Ali
   // A key that is no limit is refused (0.2.62): a misspelled maxSimilarityWork would otherwise be stored, never read, and
   // leave the similarity search unbounded. maxNestingDepth is read by run.ts and passes through here with the others.
   for (const k of Object.keys(limits ?? {})) {
-    if (!KNOWN_LIMIT_KEYS.has(k)) throw new TypeError(`Unknown limit ${JSON.stringify(k)}; the limits are ${[...KNOWN_LIMIT_KEYS].join(', ')}.`);
+    if (!KNOWN_LIMIT_KEYS.has(k)) throw new TypeError(`Unknown limit ${JSON.stringify(k)}. The limits are ${[...KNOWN_LIMIT_KEYS].join(', ')}.`);
   }
   // A member that is present and undefined takes the default, as an omitted one does (0.2.45, R22.1): spreading it
   // would have replaced the default by undefined.

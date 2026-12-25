@@ -262,7 +262,7 @@ function inlineChildren(ctx: Ctx, children: PhrasingContent[], run: InlineRun, l
       closes ??= closingTags(children);
       const end = closes.get(i) ?? -1;
       if (end < 0) {
-        ctx.issues.push({ code: 'MARKDOWN_INLINE_HTML_UNSUPPORTED', severity: 'warning', message: `A ${hiddenTag ? 'hidden' : 'left-out'} inline <${tag.name}> has no matching </${tag.name}> in the same paragraph; its text was compared as visible.`, line: node.position?.start.line ?? line, excerpt: excerpt(node.value) });
+        ctx.issues.push({ code: 'MARKDOWN_INLINE_HTML_UNSUPPORTED', severity: 'warning', message: `A ${hiddenTag ? 'hidden' : 'left-out'} inline <${tag.name}> has no matching </${tag.name}> in the same paragraph. Its text was compared as visible.`, line: node.position?.start.line ?? line, excerpt: excerpt(node.value) });
         continue;
       }
       // A closing tag of the same name below a phrasing node between the two tags ends the element earlier in HTML5 and
@@ -271,7 +271,7 @@ function inlineChildren(ctx: Ctx, children: PhrasingContent[], run: InlineRun, l
       if (end > i + 1) {
         nested ??= nestedClosers(children);
         if (hasNestedCloser(nested, tag.name, i, end)) {
-          ctx.issues.push({ code: 'MARKDOWN_INLINE_HTML_UNSUPPORTED', severity: 'warning', message: `The end of a ${hiddenTag ? 'hidden' : 'left-out'} inline <${tag.name}> could not be resolved across Markdown inline nodes (a closing tag or an end-tag sequence sits inside emphasis, a link or a code span); its text was compared as visible.`, line: node.position?.start.line ?? line, excerpt: excerpt(node.value) });
+          ctx.issues.push({ code: 'MARKDOWN_INLINE_HTML_UNSUPPORTED', severity: 'warning', message: `The end of a ${hiddenTag ? 'hidden' : 'left-out'} inline <${tag.name}> could not be resolved across Markdown inline nodes (a closing tag or an end-tag sequence sits inside emphasis, a link or a code span). Its text was compared as visible.`, line: node.position?.start.line ?? line, excerpt: excerpt(node.value) });
           continue;
         }
       }
@@ -279,7 +279,7 @@ function inlineChildren(ctx: Ctx, children: PhrasingContent[], run: InlineRun, l
       continue;
     }
     if (tag.closing) {
-      if (tag.name === 'a') ctx.issues.push({ code: 'MARKDOWN_INLINE_HTML_UNSUPPORTED', severity: 'warning', message: 'A closing </a> without an opening <a> in the same paragraph; the inline HTML structure could not be resolved reliably.', line: node.position?.start.line ?? line, excerpt: excerpt(node.value) });
+      if (tag.name === 'a') ctx.issues.push({ code: 'MARKDOWN_INLINE_HTML_UNSUPPORTED', severity: 'warning', message: 'A closing </a> has no opening <a> in the same paragraph. The inline HTML structure could not be resolved reliably.', line: node.position?.start.line ?? line, excerpt: excerpt(node.value) });
       continue;
     }
     if (tag.name === 'img') {
@@ -308,7 +308,7 @@ function inlineChildren(ctx: Ctx, children: PhrasingContent[], run: InlineRun, l
       }
     }
     if (end < 0) {
-      ctx.issues.push({ code: 'MARKDOWN_INLINE_HTML_UNSUPPORTED', severity: 'warning', message: 'An inline <a> tag has no matching </a> in the same paragraph (or anchors are nested); its link was not compared.', line: node.position?.start.line ?? line, excerpt: excerpt(node.value) });
+      ctx.issues.push({ code: 'MARKDOWN_INLINE_HTML_UNSUPPORTED', severity: 'warning', message: 'An inline <a> tag has no matching </a> in the same paragraph (or anchors are nested). Its link was not compared.', line: node.position?.start.line ?? line, excerpt: excerpt(node.value) });
       continue;
     }
     const inner: InlineRun = { text: '', links: [] };
@@ -681,7 +681,7 @@ function handle(ctx: Ctx, node: RootContent, listItem?: ListInfo, tight = false)
       // read as the Markdown definitions. Up to 0.2.12 a definition was dropped without a trace, so a footnote added
       // to the Markdown passed strict mode (found by an outside review 2026-09-26). It is now a warning with its text.
       readUnlessHidden(ctx, () => {
-        ctx.issues.push({ code: 'MARKDOWN_FOOTNOTE_NOT_COMPARED', severity: 'warning', message: `Footnote [^${node.identifier}] is not compared; its text, numbers and links were left out of the comparison.`, line: node.position?.start.line, excerpt: excerpt(displayJoin(footnoteParts(node))) });
+        ctx.issues.push({ code: 'MARKDOWN_FOOTNOTE_NOT_COMPARED', severity: 'warning', message: `Footnote [^${node.identifier}] is not compared. Its text, numbers and links were left out of the comparison.`, line: node.position?.start.line, excerpt: excerpt(displayJoin(footnoteParts(node))) });
       });
       return;
     case 'thematicBreak':
@@ -1038,9 +1038,9 @@ function handleRawHtml(ctx: Ctx, value: string, line: number | undefined, listIt
         const absolute = line !== undefined && i.line !== undefined ? line + i.line - 1 : line;
         targetIssues.push({ ...i, line: absolute });
       }
-      targetIssues.push({ code: 'MARKDOWN_RAW_HTML_PARSED', severity: 'info', message: `A raw HTML block in the Markdown was parsed as HTML (${resBlocks.length} block(s)); Markdown readers that do not render HTML will not see it.`, line, excerpt: excerpt(rawUsed) });
+      targetIssues.push({ code: 'MARKDOWN_RAW_HTML_PARSED', severity: 'info', message: `A raw HTML block in the Markdown was parsed as HTML (${resBlocks.length} block(s)). Markdown readers that do not render HTML will not see it.`, line, excerpt: excerpt(rawUsed) });
     } else if (textUsed !== '') {
-      targetIssues.push({ code: 'MARKDOWN_RAW_HTML_SKIPPED', severity: 'warning', message: 'A raw HTML block in the Markdown carries text that could not be parsed into blocks; it was not compared.', line, excerpt: excerpt(rawUsed) });
+      targetIssues.push({ code: 'MARKDOWN_RAW_HTML_SKIPPED', severity: 'warning', message: 'A raw HTML block in the Markdown carries text that could not be parsed into blocks. It was not compared.', line, excerpt: excerpt(rawUsed) });
     }
     return resBlocks.length;
   };
@@ -1503,7 +1503,7 @@ function chargeWrapperWork(ctx: Ctx, wrappers: readonly Wrapper[], prefix: strin
   }
   ctx.wrapperWork += prefix.length - marks;
   if (ctx.wrapperWork > MAX_RAW_WRAPPER_WORK) {
-    throw new MarkdownExtractError(`Raw HTML wrapper limit exceeded: the elements that raw HTML blocks leave open are written in front of every later block, and this document needs more than ${MAX_RAW_WRAPPER_WORK} characters of that. The comparison was not run; close the elements within the block that opens them.`);
+    throw new MarkdownExtractError(`Raw HTML wrapper limit exceeded: the elements that raw HTML blocks leave open are written in front of every later block, and this document needs more than ${MAX_RAW_WRAPPER_WORK} characters of that. The comparison was not run. Close the elements within the block that opens them.`);
   }
 }
 
@@ -1671,7 +1671,7 @@ function walkInlineHtmlChildren(ctx: Ctx, st: InlineWalkState, children: readonl
         st.issues.push({
           code: 'MARKDOWN_INLINE_HTML_UNSUPPORTED',
           severity: 'warning',
-          message: `A </${rawName}> in a code span or in escaped text does not end the left-out inline <${rawName}>, because HTML reads it as text; the text after it was left out until a </${rawName}> that HTML reads ends the element, as in a browser.`,
+          message: `A </${rawName}> in a code span or in escaped text does not end the left-out inline <${rawName}>, because HTML reads it as text. The text after it was left out until a </${rawName}> that HTML reads ends the element, as in a browser.`,
           line: childLine ?? st.blockLine,
           excerpt: excerpt(textVal),
         });
@@ -2423,7 +2423,7 @@ export function extractMarkdown(source: string, options: MarkdownExtractOptions 
   if (shielded.text !== fm.text) unshieldTree(tree);
   const maxDepth = options.maxDepth ?? MAX_NESTING_DEPTH;
   const depth = treeDepth(tree);
-  if (depth > maxDepth) throw new MarkdownExtractError(`Markdown nesting depth ${depth} exceeds the limit of ${maxDepth} levels; the comparison was not run.`);
+  if (depth > maxDepth) throw new MarkdownExtractError(`Markdown nesting depth ${depth} exceeds the limit of ${maxDepth} levels. The comparison was not run.`);
   const ctx: Ctx = { base: options.baseUrl ?? null, source: fm.text, blocks: [], notes: [], issues: [], definitions: collectDefinitions(tree), listDepth: 0, maxDepth, wrappers: [], wrapperWork: 0, containers: [], afeOff: [], heldBy: new Map(), released: [], lifts: 0, lastGroup: null, nextId: 1, heldSeq: 0 };
   // The body goes to excerpt as it is (0.2.50, F5 of the outside review of 2026-12-05): collapsing its white space first
   // turned a tab or a line break after the colon of "https://user:<tab>secret@host/p" into a plain space, which the
@@ -2433,9 +2433,9 @@ export function extractMarkdown(source: string, options: MarkdownExtractOptions 
     ctx.notes.push(`Front matter (${fm.skippedLines} lines) was stripped as requested (--front-matter strip).`);
     ctx.issues.push({ code: 'MARKDOWN_FRONT_MATTER_STRIPPED', severity: 'info', message: `Lines 1-${fm.skippedLines} were stripped as front matter (--front-matter strip) and not compared.`, line: 1, excerpt: fmExcerpt() });
   } else if (mode === 'strip') {
-    ctx.notes.push('--front-matter strip was given but the document does not start with a fenced block; nothing was stripped.');
+    ctx.notes.push('--front-matter strip was given but the document does not start with a fenced block. Nothing was stripped.');
   } else if (fm.looksLikeYaml) {
-    ctx.issues.push({ code: 'MARKDOWN_POSSIBLE_FRONT_MATTER', severity: 'warning', message: 'The document starts with a fenced block that looks like YAML front matter. It was compared as written (nothing is removed by default); pass --front-matter strip if it is metadata.', line: 1, excerpt: fmExcerpt() });
+    ctx.issues.push({ code: 'MARKDOWN_POSSIBLE_FRONT_MATTER', severity: 'warning', message: 'The document starts with a fenced block that looks like YAML front matter. It was compared as written (nothing is removed by default). Pass --front-matter strip if it is metadata.', line: 1, excerpt: fmExcerpt() });
   }
   for (const child of tree.children) handleFlow(ctx, child);
   mergeReleased(ctx);

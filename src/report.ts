@@ -130,7 +130,7 @@ export function renderText(input: Report): string {
   out.push(source('Markdown:', report.sources.markdown));
   if (report.extraction) {
     const e = report.extraction;
-    out.push(`Extraction: HTML via ${e.html.strategy} (${e.html.confidence} confidence), ${e.html.blockCount} block(s); Markdown ${e.markdown.blockCount} block(s).`);
+    out.push(`Extraction: HTML via ${e.html.strategy} (${e.html.confidence} confidence), ${e.html.blockCount} block(s). Markdown ${e.markdown.blockCount} block(s).`);
     for (const n of [...e.html.notes, ...e.markdown.notes]) out.push(`  note: ${n}`);
   }
   if (s.coverage) {

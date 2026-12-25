@@ -58,7 +58,7 @@ function extractionError(side: 'HTML' | 'Markdown', err: unknown): RunError | nu
   if (err instanceof HtmlExtractError) return new RunError(err.message, err.value);
   if (err instanceof MarkdownExtractError) return new RunError(err.message);
   if (err instanceof LinkTargetError) return new RunError(err.message);
-  if (err instanceof RangeError) return new RunError(`The ${side} could not be parsed within the call stack (${err.message}); it is nested too deeply to compare.`);
+  if (err instanceof RangeError) return new RunError(`The ${side} could not be parsed within the call stack (${err.message}). It is nested too deeply to compare.`);
   return null;
 }
 
@@ -106,7 +106,7 @@ export class RunError extends Error {
 }
 
 export const LIMITATIONS = [
-  'Exit 0 means no rejecting difference was found in the extracted blocks; it does not prove semantic equivalence or factual correctness.',
+  'Exit 0 means no rejecting difference was found in the extracted blocks. It does not prove semantic equivalence or factual correctness.',
   'JavaScript is not executed. Content that a page renders client-side is compared as served.',
   'Only the main content is compared. Page chrome (navigation, banners, footers directly under body) is removed from the HTML on purpose.',
   'Findings are quantitative: a missing paragraph is reported as missing, not interpreted.',
@@ -229,7 +229,8 @@ function afterPrologue(body: string): string {
   return body.slice(i);
 }
 
-/** Findings about how the Markdown was delivered, produced by the URL mode before extraction. */
+/** Findings about how the Markdown was delivered, produced by the URL mode before extraction. The value of each is on
+ * the Markdown side, so it is in after (0.2.73): before is the HTML side in every finding. */
 export function deliveryFindings(md: SourceMeta, body: string): Finding[] {
   const out: Finding[] = [];
   if (md.kind !== 'url') return out;
@@ -238,19 +239,19 @@ export function deliveryFindings(md: SourceMeta, body: string): Finding[] {
   // "<html/lang=en>" is an html start tag too: the tag name ends at white space, "/" or ">" (0.2.51, F58).
   const looksHtml = /^\s*(?:<!doctype\s*html|<html[\s/>])/i.test(afterPrologue(body));
   if (md.status !== undefined && md.status >= 400) {
-    out.push({ code: 'DELIVERY_HTTP_ERROR', severity: 'error', direction: 'markdown_only', message: `The Markdown request returned HTTP ${md.status}; the error page is not treated as content.`, before: String(md.status) });
+    out.push({ code: 'DELIVERY_HTTP_ERROR', severity: 'error', direction: 'markdown_only', message: `The Markdown request returned HTTP ${md.status}. The error page is not treated as content.`, after: String(md.status) });
     return out;
   }
   if (type === 'text/html' || type === 'application/xhtml+xml' || looksHtml) {
-    out.push({ code: 'DELIVERY_MARKDOWN_IS_HTML', severity: 'error', direction: 'markdown_only', message: `The request with Accept: text/markdown returned HTML (Content-Type ${md.contentType ?? 'missing'}); the site does not deliver a Markdown representation at this address.`, before: md.contentType ?? '' });
+    out.push({ code: 'DELIVERY_MARKDOWN_IS_HTML', severity: 'error', direction: 'markdown_only', message: `The request with Accept: text/markdown returned HTML (Content-Type ${md.contentType ?? 'missing'}). The site does not deliver a Markdown representation at this address.`, after: md.contentType ?? '' });
     return out;
   }
   if (type === 'text/markdown' || type === 'text/x-markdown') return out;
   if (type === 'text/plain') {
-    out.push({ code: 'DELIVERY_CONTENT_TYPE_PLAIN', severity: 'warning', direction: 'markdown_only', message: 'The Markdown response is labelled text/plain rather than text/markdown.', before: md.contentType ?? '' });
+    out.push({ code: 'DELIVERY_CONTENT_TYPE_PLAIN', severity: 'warning', direction: 'markdown_only', message: 'The Markdown response is labelled text/plain rather than text/markdown.', after: md.contentType ?? '' });
     return out;
   }
-  out.push({ code: 'DELIVERY_UNEXPECTED_CONTENT_TYPE', severity: 'error', direction: 'markdown_only', message: `The Markdown response has an unexpected Content-Type (${md.contentType ?? 'missing'}).`, before: md.contentType ?? '' });
+  out.push({ code: 'DELIVERY_UNEXPECTED_CONTENT_TYPE', severity: 'error', direction: 'markdown_only', message: `The Markdown response has an unexpected Content-Type (${md.contentType ?? 'missing'}).`, after: md.contentType ?? '' });
   return out;
 }
 
@@ -306,8 +307,8 @@ export function run(html: SourceInput, markdown: SourceInput, options: RunOption
     throw extractionError('Markdown', err) ?? err;
   }
   report.extraction = { html: meta(h), markdown: meta(m) };
-  if (h.blocks.length === 0) throw new RunError(`HTML main content is empty (strategy ${h.strategy}); nothing to compare.`);
-  if (m.blocks.length === 0) throw new RunError('Markdown content is empty; nothing to compare.');
+  if (h.blocks.length === 0) throw new RunError(`HTML main content is empty (strategy ${h.strategy}). There is nothing to compare.`);
+  if (m.blocks.length === 0) throw new RunError('Markdown content is empty. There is nothing to compare.');
   checkLinkTargetTotal(h, 'HTML');
   checkLinkTargetTotal(m, 'Markdown');
 
