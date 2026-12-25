@@ -85,7 +85,13 @@ const linkText = (l: Link, other?: Link) => (l.masked || other?.masked ? '***' :
 // against a base of the same scheme into a path that holds the user information, and only the scheme is shown then.
 // A link resolved against a base that hides user information is shown as written (baseMasked, markBaseMaskedLinks).
 // maskBareTarget reads a target without its tabs, line feeds and carriage returns, as the URL parser does (0.2.59, n55).
-const linkHref = (l: Link, href: string) => (l.masked ? '***' : movedUserinfoMask(l.rawHref) ?? maskBareUserinfo(maskHref(maskBareTarget(l.baseMasked ? l.rawHref : href))));
+// Such a link to the page itself, as #x, names no address as it is written, so where the finding shows resolved targets it
+// is shown as the masked address of the page (0.2.75).
+const linkHref = (l: Link, href: string): string => {
+  if (l.masked) return '***';
+  const shown = movedUserinfoMask(l.rawHref) ?? maskBareUserinfo(maskHref(maskBareTarget(l.baseMasked ? l.rawHref : href)));
+  return shown === '' && l.baseMasked && href === l.resolved ? l.pageShown ?? shown : shown;
+};
 
 /**
  * Pairs the HTML block's links with the Markdown block's, in three steps.

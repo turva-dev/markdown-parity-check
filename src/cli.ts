@@ -11,7 +11,7 @@ import { fetchUrl, FetchError, validateUrl, type FetchOptions, type FetchResult 
 import { renderJson, renderText } from './report.js';
 import { runWithDeadline } from './deadline.js';
 import { errorReport, RunError, type Report, type RunOptions, type SourceInput } from './run.js';
-import { maskEnteredValue, maskUrl, movedUserinfoMask, redactText, stripControlChars } from './normalize.js';
+import { maskEnteredValue, maskUrl, redactText, shownForEntry, stripControlChars } from './normalize.js';
 import { TOOL_NAME, TOOL_VERSION } from './version.js';
 
 export const HELP = `${TOOL_NAME} ${TOOL_VERSION}
@@ -441,17 +441,21 @@ function readFileInput(file: string, base: string | null): SourceInput {
   // movedUserinfoMask first: maskUrl showed https://CORP\erik:secret@host/dir/ as https://corp/erik:secret@host/dir/ (n6).
   // maskOptionRaw, as for an argument error (0.2.50, F13): a --base-url that holds a space and a second address showed
   // its password in the source fields.
-  return { meta: { kind: 'file', file, bytes: Buffer.byteLength(body, 'utf8'), baseUrl: base ? maskOptionRaw(base) : null }, body, base };
+  // baseMasked when the base is not named by its parsed form (0.2.75): a relative link resolved against it is then shown
+  // as written, as for a --url. parseCliArgs has parsed the base, so new URL does not throw here.
+  const baseMasked = base !== null && shownForEntry(base, new URL(base).href) !== null;
+  return { meta: { kind: 'file', file, bytes: Buffer.byteLength(body, 'utf8'), baseUrl: base ? maskOptionRaw(base) : null }, body, base, ...(baseMasked ? { baseMasked } : {}) };
 }
 
 export type FetchFn = (url: string, options: FetchOptions) => Promise<FetchResult>;
 
 async function fetchInput(url: string, accept: string, args: CliArgs, fetchFn: FetchFn): Promise<SourceInput> {
   const res = await fetchFn(url, { accept, timeoutMs: args.timeoutMs, maxBytes: args.maxBytes });
-  // shownFinalUrl stands in for the final address when a redirect hid user information in it (fetchUrl).
+  // shownFinalUrl stands in for the final address when that address can hold text the masking hides (fetchUrl). The
+  // requested address is a typed value and is masked as every other one (0.2.75).
   const shownFinal = res.shownFinalUrl ?? maskUrl(res.finalUrl);
   return {
-    meta: { kind: 'url', url: shownFinal, requestedUrl: movedUserinfoMask(url) ?? maskUrl(url), status: res.status, contentType: res.contentType, accept, redirects: res.redirects, bytes: res.bytes, baseUrl: shownFinal },
+    meta: { kind: 'url', url: shownFinal, requestedUrl: maskEnteredValue(url), status: res.status, contentType: res.contentType, accept, redirects: res.redirects, bytes: res.bytes, baseUrl: shownFinal },
     body: res.body,
     base: res.finalUrl,
     ...(res.shownFinalUrl !== undefined ? { baseMasked: true } : {}),

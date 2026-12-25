@@ -15,6 +15,19 @@ export function redactReport(report: Report): Report {
 // https://***/ a second time), so redactReport leaves them as they are.
 const MASKED = new WeakSet<object>();
 
+/** An address in the form maskEnteredValue gives a typed value with white space: ***@ and the text after the last "@",
+ * with ?*** in place of a query. Masking it a second time read ?*** as a parameter name and wrote ?***=*** (0.2.75). */
+const ENTRY_MASK = /^\*\*\*@[^@?#]*(?:\?\*\*\*)?$/;
+
+/** An address of the sources as a report shows it. An address that maskUrl accepts is masked the way the CLI masks it before
+ * the report (0.2.47): a query value or a fragment that holds a space was shown from the space on. maskBareUserinfo
+ * before maskUrl (0.2.50, F57 of the outside review of 2026-12-05): user:secret@host.example#a=b is a URL with the scheme
+ * "user" and an opaque path for maskUrl, which kept the user information, and the masked fragment then hid the shape that
+ * the report masking reads as a scheme-less credential. */
+export function shownAddress(address: string): string {
+  return ENTRY_MASK.test(address) ? address : movedUserinfoMask(address) ?? maskUrl(maskBareUserinfo(address));
+}
+
 /** The source addresses (url, requestedUrl and baseUrl of each side) read through movedUserinfoMask first. A library
  * caller passes meta.baseUrl as it is, and redactText showed https://CORP\erik:secret@host/dir/ whole (n6 of the
  * independent rerun of 0.2.41, 2026-11-22). Only fields that are there are touched. */
@@ -25,12 +38,7 @@ function withSourceAddressesMasked(report: Report): Report {
     const out: SourceMeta = { ...s };
     for (const k of ['url', 'requestedUrl', 'baseUrl'] as const) {
       const v = out[k];
-      // An address that maskUrl accepts is masked the way the CLI masks it before the report (0.2.47): a query value
-      // or a fragment that holds a space was shown from the space on.
-      // maskBareUserinfo before maskUrl (0.2.50, F57 of the outside review of 2026-12-05): user:secret@host.example#a=b
-      // is a URL with the scheme "user" and an opaque path for maskUrl, which kept the user information, and the masked
-      // fragment then hid the shape that the report masking reads as a scheme-less credential.
-      if (typeof v === 'string') out[k] = movedUserinfoMask(v) ?? maskUrl(maskBareUserinfo(v));
+      if (typeof v === 'string') out[k] = shownAddress(v);
     }
     return out;
   };

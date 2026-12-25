@@ -10,7 +10,7 @@ import zlib from 'node:zlib';
 import type { Readable } from 'node:stream';
 import type { LookupFunction } from 'node:net';
 import { assertPublicHost, assertPublicResolved, BlockedAddressError, ipVersion } from './netguard.js';
-import { maskBareUserinfo, maskEnteredValue, maskUrl, movedUserinfoMask, redactText } from './normalize.js';
+import { maskBareUserinfo, maskEnteredValue, maskUrl, movedUserinfoMask, redactText, shownForEntry } from './normalize.js';
 import { TOOL_NAME, TOOL_VERSION } from './version.js';
 
 export type FetchErrorKind = 'invalid_url' | 'blocked' | 'timeout' | 'too_large' | 'redirect_loop' | 'too_many_redirects' | 'network' | 'protocol';
@@ -59,9 +59,11 @@ export interface FetchResult {
   bytes: number;
   redirects: number;
   accept: string;
-  /** Set only when a followed redirect wrote a Location that movedUserinfoMask reads as hiding user information, as
-   * in user_name:secret@host.example. The final address then carries that text in its path, so a report shows this,
-   * the scheme, two slashes, three asterisks and a slash, in its place, and the links resolved against it as written. */
+  /** What a report shows in place of the final address, set only when that address can hold text that the masking hides:
+   * after a followed redirect whose Location movedUserinfoMask reads as hiding user information, as in
+   * user_name:secret@host.example, and since 0.2.75 for a typed address that shownForEntry shows in another form than
+   * the parsed one. It is that form while no redirect has been followed, and otherwise the scheme, two slashes, three
+   * asterisks and a slash. The links resolved against the final address are then shown as written. */
   shownFinalUrl?: string;
 }
 
@@ -502,8 +504,9 @@ async function fetchWithDeadline(input: string, options: FetchOptions, maxRedire
   // named as its scheme and "//***/", in an error as in the result (the class of n1 of the independent rerun of
   // 2026-11-22, found in this fetch by reading it).
   // A typed --url of these shapes, as in http://host.example:8080\erik:secret@other.example/p, which the parser reads as
-  // a host, a port and a path, is named the same way from the first request on (L1 of the ninth check).
-  let shown: string | null = movedUserinfoMask(input) !== null ? `${url.protocol}//***/` : null;
+  // a host, a port and a path, is named the same way from the first request on (L1 of the ninth check). Another typed
+  // address is named by the form that shows less, the typed or the parsed one (0.2.75, shownForEntry).
+  let shown: string | null = movedUserinfoMask(input) !== null ? `${url.protocol}//***/` : shownForEntry(input, url.href);
   const named = (u: URL) => shown ?? maskUrl(u.href);
   for (;;) {
     if (visited.has(url.href)) throw new FetchError('redirect_loop', shown === null ? url.href : shown, `Redirect loop detected at ${named(url)}.`);
@@ -533,7 +536,9 @@ async function fetchWithDeadline(input: string, options: FetchOptions, maxRedire
       } catch {
         throw new FetchError('protocol', shown === null ? url.href : shown, `Invalid redirect target: ${movedUserinfoMask(loc) ?? maskUrl(loc)}`);
       }
-      if (shown === null && movedUserinfoMask(loc) !== null) shown = `${next.protocol}//***/`;
+      // Once an address is hidden, every later one is: a relative Location keeps its path, and a server can write the
+      // text it was sent into any Location. The scheme is that of the address the redirect leads to (0.2.75).
+      if (shown !== null || movedUserinfoMask(loc) !== null) shown = `${next.protocol}//***/`;
       try {
         url = validateUrl(next.href);
       } catch (err) {

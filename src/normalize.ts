@@ -1588,6 +1588,26 @@ function delimiterBeforeLastAt(written: string): boolean {
   return /[\\?#]/.test(tail.slice(0, end));
 }
 
+/** Whether every text that one masked form shows stands in another one, in the same order. The escapes of the URL parser are
+ * read back first, so that a space, %20 and the + of a query are the same text, and a backslash is the slash it becomes. */
+function showsOnlyWhat(form: string, other: string): boolean {
+  const plain = (text: string): string => text.replace(/\+/g, ' ').replace(/\\/g, '/').replace(/(?:%[0-9a-f]{2})+/gi, (run) => {
+    try {
+      return decodeURIComponent(run);
+    } catch {
+      return run;
+    }
+  });
+  const within = plain(other);
+  let from = 0;
+  for (const piece of plain(form).split('***')) {
+    const at = within.indexOf(piece, from);
+    if (at < 0) return false;
+    from = at + piece.length;
+  }
+  return true;
+}
+
 /**
  * A value that a person typed or passed in, as an error, a report or a form may repeat it (0.2.67, K6): the one masking
  * function of the command line and of the hosted check, which had two copies of its rules. The kind says what the value is.
@@ -1597,7 +1617,12 @@ function delimiterBeforeLastAt(written: string): boolean {
  *   the parser finds no host (user:secret@example.com parses as an opaque URL, and some shapes do not parse at all), or
  *   it holds white space (0.2.50, F13: "https://example.com/p user:secret@other.example/q" parses, the space becomes %20
  *   in the path), everything up to the last "@" is shown as ***, whatever slashes, question marks or number signs come
- *   before it. What follows the last "@" has its query values masked and its fragment dropped.
+ *   before it. What follows the last "@" has its query values masked and its fragment dropped. When the last "@" itself
+ *   stands in a query value or in the fragment, the whole value is shown as *** (0.2.75): the text after that "@" is a part
+ *   of what maskUrl hides. White space counts wherever it stands: a query value may end at a "&" of the password.
+ *   This typed form and the masked parsed address each hide text that the other one shows in some shape: the parsed one
+ *   shows the password after a space, and the typed one a password in a query name behind a user name that ends in a letter
+ *   outside ASCII. So since 0.2.75 the form that shows only what the other shows too is taken, and "***" when neither does.
  * - "selector" is a CSS selector, which is no address and is shown as written when it holds no "@". One that holds an "@"
  *   is read as an address: the reading a link target gets, or everything up to the last "@" as ***, whatever the parser
  *   would read, so a selector that is a pasted URL with a password in its path never reaches a report (0.2.43; R1/n15).
@@ -1610,22 +1635,51 @@ export function maskEnteredValue(value: string, kind: 'address' | 'selector' = '
   // showed ftp://corp.example\erik:secret@example.com/ as ftp://corp.example/erik:secret@example.com/.
   const moved = movedUserinfoMask(value);
   if (moved !== null) return moved;
-  const plain = value.replace(/[\t\n\r]/g, '');
-  let hasHost = false;
-  try {
-    hasHost = new URL(plain).host !== '';
-  } catch {
-    hasHost = false;
-  }
+  const plain = trimHref(value).replace(/[\t\n\r]/g, '');
   const at = plain.lastIndexOf('@');
+  if (at < 0) return maskUrl(value);
+  let parsed: URL | null = null;
+  try {
+    parsed = new URL(plain);
+  } catch {
+    parsed = null;
+  }
+  if (parsed === null || parsed.host === '') return afterLastAt(plain, at);
   // A value that holds white space and an '@' takes the '***@' reading even when it parses with a host (0.2.50, F13 of
   // the outside review of 2026-12-05): "https://example.com/p user:secret@other.example/q" parses, the space becomes
-  // %20 in the path, and maskUrl showed the password of the second address.
-  if ((hasHost && !/\s/.test(plain)) || at < 0) return maskUrl(value);
+  // %20 in the path, and maskUrl showed the password of the second address. A tab and a line break count too (0.2.75):
+  // the parser drops them, so the test reads the value as it was typed and not `plain`. At its ends the parser drops a
+  // space as well, and there they hide nothing: "https://example.com/@user" with a line break after it is that address.
+  const typedForm = /\s/.test(trimHref(value)) ? afterLastAt(plain, at) : maskUrl(value);
+  const parsedForm = maskUrl(parsed.href);
+  if (showsOnlyWhat(parsedForm, typedForm)) return parsedForm;
+  return showsOnlyWhat(typedForm, parsedForm) ? typedForm : '***';
+}
+
+/** A typed value as "***@" and the text after its last "@", which stands at `at`, or as "***" when that "@" stands in a query
+ * value or in the fragment. */
+function afterLastAt(plain: string, at: number): string {
+  const head = plain.slice(0, at);
+  const query = head.search(/[?#]/);
+  if (query >= 0 && (head.includes('#') || head.slice(Math.max(query, head.lastIndexOf('&'))).includes('='))) return '***';
+  // In a query the name that holds the "@" ends at the next "=" or "&", and what follows it is a value or another pair.
   const rest = plain.slice(at + 1);
-  const stop = rest.search(/[?#]/);
+  const stop = rest.search(query < 0 ? /[?#]/ : /[?#&=]/);
   const tail = stop < 0 ? rest : rest.slice(0, stop) + (rest[stop] === '?' ? '?***' : '');
   return '***@' + tail;
+}
+
+/**
+ * What a report shows in place of an address that was typed on the command line, or null when that is the masked parsed
+ * address (0.2.75), as for every address without an "@". Links resolved against an address that is not named by its parsed
+ * form are shown as written. `href` is the parsed address.
+ */
+export function shownForEntry(typed: string, href: string): string | null {
+  if (!typed.includes('@')) return null;
+  const moved = movedUserinfoMask(typed);
+  if (moved !== null) return moved;
+  const shown = maskEnteredValue(typed);
+  return shown === maskUrl(href) ? null : shown;
 }
 
 /** Masks query values, drops the fragment and removes user information of an absolute or relative href for
@@ -1814,11 +1868,22 @@ export function movedUserinfoMask(written: string): string | null {
  * as host "corp" and the user information as its path, so every relative link resolved against it carried the secret,
  * and a report showed it (n6 of the rerun of 0.2.41, 2026-11-22). A marked link is shown as it was written, not as it
  * was resolved. Display only: the comparison keeps the resolved target.
+ *
+ * Since 0.2.75, with `page`, the address of the page and the form a report shows it in, a link such as #x that leads to the
+ * page itself carries that form: as it is written it names no address, and its side of a finding was empty.
  */
-export function markBaseMaskedLinks(blocks: ReadonlyArray<{ links: Array<{ rawHref: string; baseMasked?: boolean }> }>, bases: ReadonlyArray<string | null | undefined>, baseMasked: boolean): void {
+export function markBaseMaskedLinks(
+  blocks: ReadonlyArray<{ links: Array<{ rawHref: string; resolved: string | null; baseMasked?: boolean; pageShown?: string }> }>,
+  bases: ReadonlyArray<string | null | undefined>,
+  baseMasked: boolean,
+  page?: { base: string | null | undefined; shown: string | undefined },
+): void {
   if (!baseMasked && !bases.some((b) => typeof b === 'string' && movedUserinfoMask(b) !== null)) return;
+  const withoutFragment = (address: string): string => address.split('#', 1)[0]!;
+  const own = page?.base ? resolveHref(page.base, null) : null;
   for (const block of blocks) {
     for (const link of block.links) {
+      if (own !== null && link.resolved !== null && withoutFragment(link.resolved) === withoutFragment(own)) link.pageShown = page!.shown;
       let absolute = false;
       try {
         absolute = isAbsoluteWhateverTheBase(link.rawHref);

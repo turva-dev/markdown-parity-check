@@ -15,6 +15,9 @@ export interface Link {
   /** The base the target was resolved against hides user information, so a report shows rawHref in place of
    * resolved (markBaseMaskedLinks). Never compared. */
   baseMasked?: boolean;
+  /** What a report shows for a link such as #x that leads to the page itself, set with baseMasked: the masked address of
+   * the page (markBaseMaskedLinks). Never compared. */
+  pageShown?: string;
   /** A relative target that only the HTML page's own <base href> resolved, with no base URL given by the caller. The
    * Markdown side has no such base, so the same written target there cannot be confirmed to point to the same place
    * (compare.ts). Never shown. */

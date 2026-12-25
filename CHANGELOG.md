@@ -2,6 +2,22 @@
 
 Each section is the change list of one release. The release workflow uses the section of the released version as the GitHub release notes and stops the release when that section is missing.
 
+## 0.2.75 (2026-12-25)
+
+An address typed on the command line can be masked in two ways: as the text that was typed, or as the address that the URL parser makes of it. In some shapes one of them shows a password that the other hides. A report and an error now show the form that shows less, and `***` when each shows something that the other hides. Only what is shown changes: the tool requests the same address as before, and no finding code, severity, direction, count, pass or fail result or exit code differs from 0.2.74.
+
+- A `--url` or `--markdown-url` value that holds white space and an `@`, as in `https://host.example/p user:password@other.example/q`, is shown as `***@other.example/q` in the sources and the errors of a report. Up to 0.2.74, most of these places named the address as the URL parser reads it. There the text after the space was a part of the path or the query and was shown.
+- A password in a query name, behind a user name that ends in a letter outside ASCII, as in `https://host.example/?kä:password@other.example/q`, is now masked in the field `requestedUrl` and for `--base-url` too. Up to 0.2.74, those two showed the password.
+- When an address is not shown as the URL parser reads it, a relative link that is resolved against it is shown as it is written, for `--base-url` too. The same holds when the page has a `<base href>` of its own, because a server can write the requested address into that `<base href>`.
+- After a redirect from such an address, the final address is shown as its scheme and `//***/`. That scheme is now the one of the final address, also for the shapes that were already masked in 0.2.74.
+- A tab and a line break now count as white space in a typed value that holds an `@`. The URL parser removes them, and up to 0.2.74 the masking read the value without them. At the start or the end of an address, a space, a tab or a line break does not count, because it hides nothing there. Up to 0.2.74, a space there did count for `--base-url`.
+- When a typed value is masked for its white space or because it is no URL, and its last `@` stands in a query value or in the fragment, the whole value is shown as `***`. Up to 0.2.74, the text after that `@` was shown for `--base-url`, for a value that is no URL and in an error about another option.
+- Where the address of the page is masked, a finding about a changed link target shows a link to a place on the page itself, such as `#x`, as that masked address. Up to 0.2.74, that side of the finding was empty for some of these addresses, such as a base with a backslash domain. When a `<base href>` of the page makes such a link lead to another address, its side of the finding is empty.
+- When a query follows the last `@` of a typed value that is masked for its white space, the sources show the query as `?***`. Up to 0.2.74, such a query of a `--base-url` was masked twice there and shown as `?***=***`.
+- docs/masking.md describes these rules and says that user information in the path of an address is shown.
+- A new test, `test/review-1225-entry.test.ts`, has 74 cases. 52 of them fail on 0.2.74, and the other 22 check what stays the same.
+- The README example and the verify command name 0.2.75.
+
 ## 0.2.74 (2026-12-25)
 
 The lockfile moves the development dependency `typescript` from 7.0.2 to 7.1.2, as Dependabot pull request 15 proposed. In the published code, only the version number changes.

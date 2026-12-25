@@ -7,7 +7,7 @@ import { extractHtml, HtmlExtractError, MAX_NESTING_DEPTH } from './html.js';
 import { extractMarkdown, MarkdownExtractError } from './markdown.js';
 import type { Extraction, Finding } from './model.js';
 import { LinkTargetError } from './normalize.js';
-import { redactFindings } from './report.js';
+import { redactFindings, shownAddress } from './report.js';
 import { TOOL_VERSION } from './version.js';
 
 export interface SourceMeta {
@@ -30,8 +30,9 @@ export interface SourceInput {
   body: string;
   /** Unmasked base URL for link resolution; never written to the report. */
   base: string | null;
-  /** The base came from a redirect whose Location hides user information, so links resolved against it are shown as
-   * written (fetchUrl sets shownFinalUrl then). */
+  /** The base can hold text that the masking hides, after a redirect whose Location hides user information or from a typed
+   * address that is shown in another form than the parsed one, so links resolved against it are shown as written
+   * (fetchUrl sets shownFinalUrl then). */
   baseMasked?: boolean;
 }
 
@@ -294,15 +295,19 @@ export function run(html: SourceInput, markdown: SourceInput, options: RunOption
 
   const maxDepth = options.limits?.maxNestingDepth ?? MAX_NESTING_DEPTH;
   if (typeof maxDepth !== 'number' || Number.isNaN(maxDepth) || maxDepth <= 0) throw new TypeError(`Limit maxNestingDepth must be a positive number (got ${String(maxDepth)}).`);
+  const shownBase = (m: SourceMeta): string | undefined => {
+    const address = m.url ?? m.baseUrl;
+    return address ? shownAddress(address) : undefined;
+  };
   let h: Extraction;
   try {
-    h = extractHtml(html.body, { profile: options.htmlProfile, selector: options.selector, baseUrl: html.base, baseMasked: html.baseMasked ?? false, maxDepth });
+    h = extractHtml(html.body, { profile: options.htmlProfile, selector: options.selector, baseUrl: html.base, baseMasked: html.baseMasked ?? false, shownBase: shownBase(html.meta), maxDepth });
   } catch (err) {
     throw extractionError('HTML', err) ?? err;
   }
   let m: Extraction;
   try {
-    m = extractMarkdown(markdown.body, { baseUrl: markdown.base, baseMasked: markdown.baseMasked ?? false, frontMatter: options.frontMatter ?? 'keep', maxDepth });
+    m = extractMarkdown(markdown.body, { baseUrl: markdown.base, baseMasked: markdown.baseMasked ?? false, shownBase: shownBase(markdown.meta), frontMatter: options.frontMatter ?? 'keep', maxDepth });
   } catch (err) {
     throw extractionError('Markdown', err) ?? err;
   }

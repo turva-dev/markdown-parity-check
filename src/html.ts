@@ -14,8 +14,10 @@ export interface HtmlExtractOptions {
   selector?: string;
   /** Base URL for resolving relative links; a <base href> in the document takes precedence. */
   baseUrl?: string | null;
-  /** The base came from a redirect whose Location hides user information (markBaseMaskedLinks). */
+  /** The base can hold text that the masking hides (SourceInput in run.ts, markBaseMaskedLinks). */
   baseMasked?: boolean;
+  /** What a report shows for the base, used for a link to the page itself when the base is masked. */
+  shownBase?: string;
   /** Deepest element nesting accepted, counted from the document root. Default MAX_NESTING_DEPTH. */
   maxDepth?: number;
   /** Internal, set only by the Markdown extractor for a raw HTML block wrapped in a synthetic <body> (not part of the
@@ -1172,6 +1174,6 @@ export function extractHtml(source: string, options: HtmlExtractOptions = {}): E
     for (const b of ctx.blocks) for (const l of b.links) if (l.resolved !== null && resolveHref(l.rawHref, null) === null) l.viaDeclaredBase = true;
   }
   // The written <base href> is read too: its resolved form has lost the backslash that marks the shape.
-  markBaseMaskedLinks(ctx.blocks, [options.baseUrl, base, baseEl instanceof Element ? baseEl.attribs['href'] : null], options.baseMasked ?? false);
+  markBaseMaskedLinks(ctx.blocks, [options.baseUrl, base, baseEl instanceof Element ? baseEl.attribs['href'] : null], options.baseMasked ?? false, { base: options.baseUrl, shown: options.shownBase });
   return { blocks: ctx.blocks, strategy: profile === 'generic' ? strategy : `${strategy};profile:starlight`, confidence, notes, issues };
 }

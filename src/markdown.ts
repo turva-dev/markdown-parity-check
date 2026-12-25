@@ -16,6 +16,8 @@ export interface MarkdownExtractOptions {
   baseUrl?: string | null;
   /** The base came from a redirect whose Location hides user information (markBaseMaskedLinks). */
   baseMasked?: boolean;
+  /** What a report shows for the base, used for a link to the page itself when the base is masked. */
+  shownBase?: string;
   /**
    * 'keep' (default): nothing is removed; a document that starts with a fence that looks like YAML front
    * matter is compared as written and flagged with a warning. 'strip': the user has said the document
@@ -2443,6 +2445,6 @@ export function extractMarkdown(source: string, options: MarkdownExtractOptions 
     for (const b of ctx.blocks) if (b.location.line !== undefined) b.location.line += fm.skippedLines;
     for (const i of ctx.issues) if (i.code !== 'MARKDOWN_FRONT_MATTER_STRIPPED' && i.line !== undefined) i.line += fm.skippedLines;
   }
-  markBaseMaskedLinks(ctx.blocks, [options.baseUrl], options.baseMasked ?? false);
+  markBaseMaskedLinks(ctx.blocks, [options.baseUrl], options.baseMasked ?? false, { base: options.baseUrl, shown: options.shownBase });
   return { blocks: ctx.blocks, strategy: 'markdown', confidence: 'high', notes: ctx.notes, issues: ctx.issues };
 }
