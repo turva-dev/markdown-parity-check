@@ -48,6 +48,12 @@ const MARKDOWN = '# Hello\n\nSee [next](other), [x](y) and [z](#z).\n';
 
 let server: http.Server;
 let origin = '';
+/** The request targets of the addresses that the tests give, each under itself (`cli` adds them). A server that repeats the
+ * address it was asked for answers from here and never writes the text of a request into a response (0.2.76). */
+const expected = new Map<string, string>();
+/** Targets that a repeating answer was asked for and no test gave. The last hook requires that there are none. */
+const strangers: string[] = [];
+const expect = (target: string): string => { expected.set(target, target); return target; };
 const resolver: Resolver = async (h) => {
   if (h === HOST) return [{ address: '127.0.0.1', family: 4 }];
   throw new Error(`ENOTFOUND ${h}`);
@@ -57,19 +63,21 @@ before(async () => {
     const target = req.url ?? '/';
     const kind = /^\/([a-z]+)/.exec(target)?.[1] ?? '';
     const go = (location: string) => { res.writeHead(302, { location }); res.end(); };
+    const asked = expected.get(target);
+    if (asked === undefined && /^(?:loop|many|slash|echo)/.test(kind)) { strangers.push(target); res.writeHead(500); return res.end('no'); }
     if (kind.startsWith('missing')) { res.writeHead(404); return res.end('no'); }
     if (kind.startsWith('silent')) return;
     if (kind.startsWith('big')) { res.writeHead(200, { 'content-type': 'text/html' }); return res.end('a'.repeat(200_000)); }
-    if (kind.startsWith('loop')) return go(target);
-    if (kind.startsWith('many')) return go(`${target}x`);
+    if (kind.startsWith('loop')) return go(asked!);
+    if (kind.startsWith('many')) return go(expect(`${asked}x`));
     if (kind.startsWith('noloc')) { res.writeHead(302); return res.end(); }
     if (kind.startsWith('badloc')) return go('http://[');
     if (kind.startsWith('relative') && !target.includes('landed')) return go('landed');
-    if (kind.startsWith('slash') && !target.endsWith('/')) return go(`${target}/`);
+    if (kind.startsWith('slash') && !target.endsWith('/')) return go(expect(`${asked}/`));
     if (kind.startsWith('clean')) return go('/ok');
     if (kind.startsWith('encoding')) { res.writeHead(200, { 'content-encoding': 'unknown' }); return res.end('x'); }
     if (kind.startsWith('reset')) return void req.socket.destroy();
-    if (kind.startsWith('echo')) { res.writeHead(200, { 'content-type': 'text/html' }); return res.end(`<html><head><base href="${origin}${target}"></head><body>${HTML}</body></html>`); }
+    if (kind.startsWith('echo')) { res.writeHead(200, { 'content-type': 'text/html' }); return res.end(`<html><head><base href="${origin}${asked}"></head><body>${HTML}</body></html>`); }
     const markdown = (req.headers['accept'] ?? '').includes('text/markdown');
     res.writeHead(200, { 'content-type': markdown ? 'text/markdown' : 'text/html' });
     return res.end(markdown ? MARKDOWN : HTML);
@@ -77,11 +85,15 @@ before(async () => {
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   origin = `http://${HOST}:${(server.address() as AddressInfo).port}`;
 });
-after(() => new Promise<void>((r) => { server.closeAllConnections(); server.close(() => r()); }));
+after(async () => {
+  await new Promise<void>((r) => { server.closeAllConnections(); server.close(() => r()); });
+  assert.deepEqual(strangers, []);
+});
 
 interface Outcome { code: number; stdout: string; stderr: string; all: string }
 
 async function cli(args: string[], timeoutMs = 10_000): Promise<Outcome> {
+  for (const a of args.filter((x) => x.startsWith(origin))) { const u = new URL(a); expect(u.pathname + u.search); }
   let stdout = '';
   let stderr = '';
   const io = { stdout: (s: string) => { stdout += s; }, stderr: (s: string) => { stderr += s; } };
@@ -369,6 +381,7 @@ describe('the comparison and ordinary addresses are unchanged', () => {
     const source = (body: string): SourceInput => ({ meta: { kind: 'url', url: 'https://host.example/p', contentType: 'text/markdown', bytes: body.length }, body, base: 'https://host.example/p' });
     const report = run(source(HTML), source(MARKDOWN), { strict: false, mode: 'url' });
     assert.deepEqual(report.findings.map((f) => f.before), ['https://host.example/next', 'https://host.example/p', 'https://host.example/z']);
-    assert.ok(renderText(report).includes('https://host.example/p') && renderJson(report).includes('https://host.example/p'));
+    assert.equal((JSON.parse(renderJson(report)) as Report).findings[1]!.before, 'https://host.example/p');
+    assert.equal(renderText(report).split('\n').filter((line) => line.trim() === 'before: https://host.example/p').length, 1);
   });
 });

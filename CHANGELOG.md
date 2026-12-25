@@ -2,6 +2,14 @@
 
 Each section is the change list of one release. The release workflow uses the section of the released version as the GitHub release notes and stops the release when that section is missing.
 
+## 0.2.76 (2026-12-25)
+
+In the published code, only the version number changes. In the repository, two test files and the release workflow change.
+
+- Four code scanning alerts of CodeQL on `test/review-1225-entry.test.ts` are fixed. The test server answers with addresses that the test gives it and no longer writes the text of a request into a response, and one test compares whole addresses in place of parts of the report. The test has the same 74 cases.
+- The release workflow now asks npm for the new version up to 40 times, 15 seconds apart. Before, it stopped after 20, and at least four releases needed another run because npm served the new package later than that.
+- The README example and the verify command name 0.2.76.
+
 ## 0.2.75 (2026-12-25)
 
 An address typed on the command line can be masked in two ways: as the text that was typed, or as the address that the URL parser makes of it. In some shapes one of them shows a password that the other hides. A report and an error now show the form that shows less, and `***` when each shows something that the other hides. Only what is shown changes: the tool requests the same address as before, and no finding code, severity, direction, count, pass or fail result or exit code differs from 0.2.74.

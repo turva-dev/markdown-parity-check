@@ -185,8 +185,9 @@ jobs:
             npm publish "./release-pack/$TARBALL" --provenance --access public
             # npm may answer 404 for a few minutes while it processes the new version (the 0.2.0 run
             # failed on that). Only that delay and temporary registry statuses are waited out, at most
-            # 20 attempts 15 s apart; a mismatch or any other error still stops the release at once.
-            node release-pack/release-check.js --tarball "release-pack/$TARBALL" --name "$NAME" --version "$VERSION" --save "registry/$TARBALL" --wait-for-publish --attempts 20 --interval-ms 15000
+            # 40 attempts 15 s apart, because 20 ran out on 0.2.19, 0.2.20, 0.2.68 and 0.2.75; a mismatch or any
+            # other error still stops the release at once.
+            node release-pack/release-check.js --tarball "release-pack/$TARBALL" --name "$NAME" --version "$VERSION" --save "registry/$TARBALL" --wait-for-publish --attempts 40 --interval-ms 15000
           elif [ "$CHECK" -ne 0 ]; then
             echo "release-check failed with exit $CHECK; not creating a tag or a release" >&2
             exit 1

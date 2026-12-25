@@ -267,7 +267,7 @@ describe('release workflow', () => {
     const checks = [...step.matchAll(/node release-pack\/release-check\.js[^\n]*/g)].map((m) => m[0]);
     assert.equal(checks.length, 2);
     assert.equal(checks[0]!.includes('--wait-for-publish'), false, 'the first check decides whether to publish and must answer at once');
-    assert.match(checks[1]!, /--wait-for-publish --attempts 20 --interval-ms 15000$/);
+    assert.match(checks[1]!, /--wait-for-publish --attempts 40 --interval-ms 15000$/);
     assert.equal((step.match(/npm publish /g) ?? []).length, 1);
     assert.match(step, /if \[ "\$CHECK" -eq 10 \]; then\s+(?:#[^\n]*\n\s+)*npm publish /);
   });
