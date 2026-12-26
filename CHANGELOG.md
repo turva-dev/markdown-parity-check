@@ -2,6 +2,19 @@
 
 Each section is the change list of one release. The release workflow uses the section of the released version as the GitHub release notes and stops the release when that section is missing.
 
+## 0.2.77 (2026-12-26)
+
+In the query of an address, a password is now masked behind a user name that ends in any character outside ASCII. It was already masked behind a user name of ASCII letters. In both cases a path, a query value or a fragment value must follow the host name. Only what is shown changes: no finding code, severity, direction, count, pass or fail result or exit code differs from 0.2.76.
+
+- In `https://host.example/?kÄ:password@other.example/q`, the password was shown in the findings, sources and errors of a report. Behind a small `ä` it was masked in the sources and errors, and the findings showed it. The masking read a user name only when the character right before the colon was an ASCII letter, or was a digit or one of `+`, `.` and `-` that came after such a letter. The URL parser writes `ä` as `%C3%A4`, and the masking read the A4 at its end as a name. A test typed each character from U+0080 to U+024F between `https://turva.dev/no-such-page?k` and `:password@other.example/q`, and 208 of the 464 addresses came back with the password. As a link target, 430 of them showed it.
+- `NUMBER_CHANGED` gave the digits of such a password as the numbers that differ. It now leaves them out, as behind a user name of ASCII letters.
+- The password is now masked in running text too, and in the query of an address that starts with two slashes or with `mailto:`.
+- A password that holds an equals sign or an ampersand is masked in full behind such a name. With 0.2.76, `https://host.example/?kÄ:pass=word@other.example/q` showed `pass`. In the sources and errors of a report, the same address with `ä` was shown as `***` alone, and it is now shown as `https://host.example/?k%C3%A4%3A***=***`.
+- The section of 0.2.75 said that a password behind a user name that ends in a letter outside ASCII is masked. That was true only for some of these letters, and only in the sources and errors of a report.
+- docs/masking.md now describes a password in a query. The path of an address is shown as before.
+- A new test, `test/review-1226-query-name.test.ts`, has twenty-one cases. Fifteen of them fail on 0.2.76, and the other six check what stays the same.
+- The version in the README example and in the verify command is 0.2.77.
+
 ## 0.2.76 (2026-12-25)
 
 In the published code, only the version number changes. In the repository, two test files and the release workflow change.

@@ -812,11 +812,13 @@ export function maskAuthorityUserinfo(text: string, whiteSpaceInside = false): s
 }
 
 /** One user information found by findUserinfoSpans: start is the first character of the scheme, from the first
- * character after "://" and at the "@" that ends the user information. */
+ * character after "://" and at the "@" that ends the user information. inName marks one that findBareUserinfoSpans found
+ * after a question mark behind a character outside ASCII (0.2.77). */
 export interface UserinfoSpan {
   start: number;
   from: number;
   at: number;
+  inName?: true;
 }
 
 /** One to five ASCII digits in text[from, to): a port. */
@@ -947,17 +949,40 @@ const COLON_TAB_TOKEN = new RegExp('(?:[^\\s<>"]|(?<=:(?:' + CONTROL_CHARS.sourc
  * outside review of 2026-12-05). The URL parser drops that tab, so ":\tsecret@host.example/p" and "user:\tsecret@host.example/p"
  * hide a secret, but the collapse of white space turned the tab into the plain space of prose before the masking read the
  * block text, and the excerpt showed the secret. Only a token that movedUserinfoMask reads as credential-shaped or that
- * findBareUserinfoSpans finds is changed, so "Note:\tjane@example.com" is shown as it was. Display only.
+ * findBareUserinfoSpans finds is changed, so "Note:\tjane@example.com" is shown as it was. Behind a label outside ASCII (0.2.77)
+ * only the tabs of its own password go, and only when movedUserinfoMask does not hide the word behind the tab whole: in
+ * ?kä:<tab>one?ä:two@host.example/p the masking hides that word, and without the tab it would show "one". Display only.
  */
 function dropColonTabs(text: string): string {
   if (!text.includes('@') || !COLON_TAB.test(text)) return text;
   return text.replace(COLON_TAB_TOKEN, (token) => {
     if (!token.includes('@') || !COLON_TAB.test(token)) return token;
     const plain = stripControlChars(token);
-    const [lead, end] = tokenCore(plain);
-    const core = plain.slice(lead, end);
-    const hides = (movedUserinfoMask(core) !== null && credentialShaped(core)) || findBareUserinfoSpans(plain).length > 0;
-    return hides ? token.replace(COLON_TAB_ALL, ':') : token;
+    const hiddenWhole = (word: string) => {
+      const [lead, end] = tokenCore(word);
+      const core = word.slice(lead, end);
+      return movedUserinfoMask(core) !== null && credentialShaped(core);
+    };
+    const wordAt = (i: number) => {
+      const word = /[^\s<>"]*/y;
+      word.lastIndex = i;
+      return word.exec(plain)![0];
+    };
+    if (hiddenWhole(plain) || findBareUserinfoSpans(plain, false, false).length > 0) return token.replace(COLON_TAB_ALL, ':');
+    const named = findBareUserinfoSpans(plain).filter((s) => s.inName === true);
+    if (named.length === 0) return token;
+    let colon = -1;
+    let n = 0;
+    let kept = false;
+    return token.replace(COLON_TAB_ALL, (written) => {
+      // The control characters between the colon and the tab are gone in `plain`, so the matches of both follow the same order.
+      colon = plain.indexOf(':\t', colon + 1);
+      while (n < named.length && named[n]!.at < colon) n++;
+      const inside = n < named.length && named[n]!.from <= colon + 1;
+      // A tab that stays ends the word, and the question mark is then no longer in the word of the next one.
+      kept ||= !inside || hiddenWhole(wordAt(colon + 2));
+      return kept ? written : ':';
+    });
   });
 }
 
@@ -1169,7 +1194,10 @@ function isBareHostText(t: string, from: number, to: number): boolean {
  * Not a span, so shown as written: a special scheme (https:user@host/ is masked by the other rules), a scheme of
  * ADDRESS_SCHEMES, a label that follows a slash (the authority rules read //name:secret@host/), an address that
  * no delimiter follows, as in "Contact:jane@example.com", and a question mark or a number sign that is not followed by
- * a value, as in "Did you mean To:jane@example.com?". "label:jane@example.com" with no space is therefore shown
+ * a value, as in "Did you mean To:jane@example.com?". After a question mark of the run, or of the target, a character outside
+ * ASCII right in front of the colon counts as a label too, typed or percent-encoded (0.2.77): ?kÄ:secret@host.example/p was
+ * shown, and ?k%C3%A4: was read only because the A of its last byte is a letter. outsideAscii false leaves those labels out,
+ * for the rules that must decide as they did before. "label:jane@example.com" with no space is therefore shown
  * unless a path, a query value or a fragment value follows, because text alone cannot tell a label from a user name.
  * A failed candidate is scanned to its own delimiter and a found one to its "@", so the scan stays linear. The result
  * is a display aid and is never part of a comparison key.
@@ -1180,11 +1208,21 @@ const BARE_RUN = /[^\s<>]+/gu;
 // < and > as docs/masking.md says.
 const TARGET_RUN = /[^\s]+/gu;
 
-export function findBareUserinfoSpans(source: string, wholeTarget = false): UserinfoSpan[] {
+/** The length of a character outside ASCII that stands at position i right in front of a colon: 1 as typed, 3 for its last
+ * percent-encoded byte, and 0 when there is none. */
+function outsideAsciiBeforeColon(t: string, i: number): number {
+  const c = t.charCodeAt(i);
+  if (c > 0x7f) return t.charCodeAt(i + 1) === 0x3a ? 1 : 0;
+  return c === 0x25 && t.charCodeAt(i + 3) === 0x3a && /^[89a-f][0-9a-f]$/i.test(t.slice(i + 1, i + 3)) ? 3 : 0;
+}
+
+export function findBareUserinfoSpans(source: string, wholeTarget = false, outsideAscii = true): UserinfoSpan[] {
   const spans: UserinfoSpan[] = [];
   // A tab right after the colon belongs to the user information, as it does after "://" (the other white space ends
   // the run). The tab is read as a letter, which keeps every position, so the spans index the source text.
   const text = source.includes(':\t') ? source.replace(/:\t/g, ':a') : source;
+  const questionIn = (t: string, from: number) => (t.includes('?') ? from + t.indexOf('?') : Infinity);
+  const targetQuestion = wholeTarget ? questionIn(text, 0) : Infinity;
   // Tokens end at white space and at < and > only (0.2.50, F46 of the outside review of 2026-12-05): a quote or a parenthesis
   // inside the user information, as in user:Super'secret@host.example/p, is part of the password and not the end of the
   // run. The shared RUN, which ends at the quotes and the parentheses, stays as it is for urlStart.
@@ -1196,14 +1234,16 @@ export function findBareUserinfoSpans(source: string, wholeTarget = false): User
     if (!run[0].includes('@')) continue;
     let lastEquals = e - 1;
     while (lastEquals >= s && text.charCodeAt(lastEquals) !== 0x3d) lastEquals--;
+    const question = !outsideAscii ? Infinity : wholeTarget ? targetQuestion : questionIn(run[0], s);
     let i = s;
     while (i < e) {
-      if (!isLetter(text.charCodeAt(i)) || (i > s && isSchemeChar(text.charCodeAt(i - 1)))) {
+      const outside = i > question ? outsideAsciiBeforeColon(text, i) : 0;
+      if (outside === 0 && (!isLetter(text.charCodeAt(i)) || (i > s && isSchemeChar(text.charCodeAt(i - 1))))) {
         i++;
         continue;
       }
-      let b = i;
-      while (b < e && isSchemeChar(text.charCodeAt(b))) b++;
+      let b = i + outside;
+      while (outside === 0 && b < e && isSchemeChar(text.charCodeAt(b))) b++;
       if (b + 1 >= e || text.charCodeAt(b) !== 0x3a) {
         i = b;
         continue;
@@ -1223,11 +1263,12 @@ export function findBareUserinfoSpans(source: string, wholeTarget = false): User
         else if (d === 0x23) ok = lastEquals > k;
       }
       if (ok) {
-        const prev = i > s ? text.charCodeAt(i - 1) : -1;
+        // Behind a character outside ASCII a slash in front of it changes nothing: up to 0.2.76 ?/%C3%A4: was masked.
+        const prev = i > s && outside === 0 ? text.charCodeAt(i - 1) : -1;
         ok = prev !== 0x2f && prev !== 0x5c && specialSchemeLength(text, i, e) !== b - i && !ADDRESS_SCHEMES.has(text.slice(i, b).toLowerCase());
       }
       if (ok) {
-        spans.push({ start: i, from: b + 1, at: lastAt });
+        spans.push(outside === 0 ? { start: i, from: b + 1, at: lastAt } : { start: i, from: b + 1, at: lastAt, inName: true });
         i = lastAt + 1;
       } else i = k;
     }
@@ -1256,25 +1297,30 @@ function queryHoldsValue(text: string, from: number, e: number): boolean {
 
 /** maskBareUserinfo for a link target, which the URL parser reads without its tabs, line feeds and carriage returns: a
  * "user:pass<tab>secret@host.example#a=b" has no run that the scan of the written text can read (0.2.59, n55). The text
- * without them is read when the written text shows nothing to mask, and what it hides is shown without them. */
+ * without them is read when the written text shows nothing to mask, and what it hides is shown without them. A label outside
+ * ASCII in a query (0.2.77) does not count there, because another password may still stand behind a tab. */
 export function maskBareTarget(target: string): string {
   const direct = maskBareUserinfo(target, true);
-  if (direct !== target || !/[\t\n\r]/.test(target)) return direct;
+  const ascii = (t: string) => maskBareUserinfo(t, true, false) !== t;
+  if (!/[\t\n\r]/.test(target) || ascii(target)) return direct;
   const stripped = target.replace(/[\t\n\r]/g, '');
+  if (direct !== target && !ascii(stripped)) return direct;
   const viaStripped = maskBareUserinfo(stripped, true);
   return viaStripped !== stripped ? viaStripped : direct;
 }
 
 /** Masks the user information of every "label:name@host/path" that findBareUserinfoSpans finds, and leaves the label,
- * the host and the rest as they are: user:secret@host.example/p?x=1 reads user:***@host.example/p?x=1. Display only. */
-export function maskBareUserinfo(text: string, wholeTarget = false): string {
+ * the host and the rest as they are: user:secret@host.example/p?x=1 reads user:***@host.example/p?x=1. Behind a name of a
+ * query that ends in a character outside ASCII, a password that holds an equals sign keeps one, so what follows it stays a
+ * query value and is hidden as it was up to 0.2.76. Display only. */
+export function maskBareUserinfo(text: string, wholeTarget = false, outsideAscii = true): string {
   if (!text.includes('@')) return text;
-  const spans = findBareUserinfoSpans(text, wholeTarget);
+  const spans = findBareUserinfoSpans(text, wholeTarget, outsideAscii);
   if (spans.length === 0) return text;
   let out = '';
   let pos = 0;
   for (const s of spans) {
-    out += text.slice(pos, s.from) + '***@';
+    out += text.slice(pos, s.from) + (s.inName === true && text.slice(s.from, s.at).includes('=') ? '***=@' : '***@');
     pos = s.at + 1;
   }
   return out + text.slice(pos);
@@ -1355,7 +1401,8 @@ export function maskMovedUserinfoTokens(text: string): string {
     const shown = movedUserinfoMask(core);
     if (shown === null || !(credentialShaped(core) || bareBehindInvisible(core) !== null)) return token;
     own ??= findUserinfoSpans(text, true);
-    bare ??= findBareUserinfoSpans(text);
+    // Read without the labels outside ASCII of 0.2.77: this rule hides the whole token, which is more than they hide.
+    bare ??= findBareUserinfoSpans(text, false, false);
     // Left to those rules only when one of them ends at the last "@" of the token, so that it masks as far as this one
     // would; https://erik@corp:secret#x@host/ has a span that ends at its first "@" and is masked here.
     const lastAt = offset + token.lastIndexOf('@');
@@ -1546,13 +1593,15 @@ export function maskUrl(url: string): string {
  * K2). The host of such a text holds a character that maskBareUserinfo does not read as part of a host name, so the written
  * text was shown whole, although a reader sees "user:secret@host.example". The result is the full masked form of the text
  * without the invisible characters, so a query value and a fragment are masked as for the same text written without them
- * (0.2.69, M2). No recursion: the text handed to maskUrl holds none of the listed characters, so this function returns
+ * (0.2.69, M2). Both texts are read without the labels outside ASCII that 0.2.77 added, so this function returns null in the
+ * same cases as before. No recursion: the text handed to maskUrl holds none of the listed characters, so this function returns
  * null for it at once. */
 function bareBehindInvisible(text: string): string | null {
   const listed = text.replace(INVISIBLE_LISTED, '');
   if (listed === text) return null;
-  const bare = maskBareUserinfo(listed);
-  return bare !== listed && maskBareUserinfo(text) === text ? maskUrl(listed) : null;
+  // Asked of the masked text and not of the spans: a "***@" that an earlier pass wrote is a span with nothing left to mask.
+  const masks = (t: string) => maskBareUserinfo(t, false, false) !== t;
+  return masks(listed) && !masks(text) ? maskUrl(listed) : null;
 }
 
 /** Whether the URL parser finds a user name or a password in a target, read against an https base when it has no scheme. */
@@ -1620,9 +1669,10 @@ function showsOnlyWhat(form: string, other: string): boolean {
  *   before it. What follows the last "@" has its query values masked and its fragment dropped. When the last "@" itself
  *   stands in a query value or in the fragment, the whole value is shown as *** (0.2.75): the text after that "@" is a part
  *   of what maskUrl hides. White space counts wherever it stands: a query value may end at a "&" of the password.
- *   This typed form and the masked parsed address each hide text that the other one shows in some shape: the parsed one
- *   shows the password after a space, and the typed one a password in a query name behind a user name that ends in a letter
- *   outside ASCII. So since 0.2.75 the form that shows only what the other shows too is taken, and "***" when neither does.
+ *   This typed form and the masked parsed address can each hide text that the other one shows: the parsed one shows the
+ *   password after a space, and up to 0.2.76 the typed one showed a password in a query name behind some user names that end
+ *   in a character outside ASCII. So since 0.2.75 the form that shows only what the other shows too is taken, and "***" when
+ *   neither does.
  * - "selector" is a CSS selector, which is no address and is shown as written when it holds no "@". One that holds an "@"
  *   is read as an address: the reading a link target gets, or everything up to the last "@" as ***, whatever the parser
  *   would read, so a selector that is a pasted URL with a password in its path never reaches a report (0.2.43; R1/n15).
@@ -1692,6 +1742,8 @@ export function maskHref(href: string): string {
     const u = new URL(href);
     u.username = '';
     u.password = '';
+    const query = maskQueryNames(u.search, u.hash);
+    if (query !== u.search) u.search = query;
     // One pass: a Set keeps the first-seen key order and merges duplicates, and the
     // masked query is built once with append. Calling searchParams.set for each key re-serializes the whole query
     // every time, which is quadratic in the number of keys (20 000 keys took tens of seconds). An empty
@@ -1713,6 +1765,24 @@ export function maskHref(href: string): string {
     }
     return h;
   }
+}
+
+/** The query of a parsed address with every "name:secret@host.example/path" in it masked, when the query or the fragment holds
+ * a character outside ASCII right in front of a colon (0.2.77). maskBareUserinfo reads the address as it was written, where a
+ * space in the password ends the run. Here the space is percent-encoded and the password is read in full. The fragment is read
+ * too, because it can end the host. A password that holds an equals sign keeps one, behind every name here. Without such a
+ * character in front of a colon the query stays as it is. */
+function maskQueryNames(search: string, hash: string): string {
+  const read = search + hash;
+  if (!/%[89a-f][0-9a-f]:/i.test(read)) return search;
+  let out = '';
+  let pos = 0;
+  for (const s of findBareUserinfoSpans(read, true)) {
+    if (s.at >= search.length) break;
+    out += `${search.slice(pos, s.from)}***${search.slice(s.from, s.at).includes('=') ? '=' : ''}@`;
+    pos = s.at + 1;
+  }
+  return out + search.slice(pos);
 }
 
 const SPECIAL_SCHEMES = new Set(['ftp', 'file', 'http', 'https', 'ws', 'wss']);
