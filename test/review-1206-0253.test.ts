@@ -17,12 +17,11 @@
 // Every expectation below was read from a real browser's tree builder (DOMParser in the desktop app's built-in browser,
 // 2026-12-06), with the Markdown rendered by micromark with GFM and raw HTML and the tool's skip list counted as not
 // shown, not from the tool's own output. A test whose name ends in "(control)" is a shape 0.2.52 already read right; it
-// passes on both builds.
+// passes on both builds. Since 0.3.0 parse5 builds the tree, and the tests of the old parser's own rules are gone.
 
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { extractHtml } from '../src/html.js';
-import { blockStartPops, impliedEndPops, strayTablePart, tableStartPops } from '../src/endtag.js';
 import { run, type RunOptions, type SourceInput } from '../src/run.js';
 
 const opts: RunOptions = { strict: true, mode: 'offline' };
@@ -121,67 +120,4 @@ describe('an element that closes a paragraph', () => {
       assert.equal(sees(md ? compare('', text) : compare(text, '# T\n')), shows);
     });
   }
-  // The stack is innermost first, as htmlparser2 keeps it.
-  it('closes the paragraph with what is open in it', () => {
-    assert.equal(blockStartPops(['p', 'body'], 'li'), 1);
-    assert.equal(blockStartPops(['span', 'p', 'body'], 'div'), 2);
-    // Since 0.2.54 a formatting element closes with the paragraph and the parser opens it again (Tek-961).
-    assert.equal(blockStartPops(['b', 'p', 'body'], 'div'), 2);
-  });
-  it('leaves the paragraph to htmlparser2 across another such element or a button', () => {
-    assert.equal(blockStartPops(['li', 'p', 'body'], 'div'), null);
-    assert.equal(blockStartPops(['button', 'p', 'body'], 'div'), null);
-    assert.equal(blockStartPops(['form', 'span', 'p', 'body'], 'div'), null);
-    assert.equal(blockStartPops(['select', 'p', 'body'], 'div'), null);
-  });
-  it('does nothing without a paragraph, for a table start tag or while svg or math is open', () => {
-    assert.equal(blockStartPops(['span', 'body'], 'div'), null);
-    assert.equal(blockStartPops(['p', 'body'], 'table'), null);
-    assert.equal(blockStartPops(['p', 'svg', 'body'], 'div'), null);
-    assert.equal(blockStartPops(['p', 'body'], 'span'), null);
-  });
-  it('leaves a paragraph a browser has closed already to a later table start tag', () => {
-    assert.equal(tableStartPops(['li', 'p', 'body'], 'table'), 0);
-    // Since 0.2.54 the table start tag closes the paragraph with a formatting element in it (Tek-961).
-    assert.equal(tableStartPops(['b', 'p', 'body'], 'table'), 2);
-  });
-});
-
-describe('the table start rule itself', () => {
-  // The stack is innermost first, as htmlparser2 keeps it.
-  it('closes back to the table, the row group or the row', () => {
-    assert.equal(tableStartPops(['div', 'table', 'body'], 'tr'), 1);
-    assert.equal(tableStartPops(['span', 'div', 'tbody', 'table'], 'tr'), 2);
-    assert.equal(tableStartPops(['div', 'tr', 'tbody', 'table'], 'td'), 1);
-  });
-  it('closes a cell with what is open in it, and then the row for a row start tag', () => {
-    assert.equal(tableStartPops(['div', 'td', 'tr', 'tbody', 'table'], 'td'), 2);
-    assert.equal(tableStartPops(['div', 'td', 'tr', 'tbody', 'table'], 'tr'), 3);
-  });
-  it('ends the open table for a table start tag directly in a table part, and nests one in a cell', () => {
-    assert.equal(tableStartPops(['span', 'tr', 'tbody', 'table', 'body'], 'table'), 4);
-    assert.equal(tableStartPops(['div', 'td', 'tr', 'table'], 'table'), 0);
-  });
-  it('closes an open paragraph in button scope for a table start tag', () => {
-    assert.equal(tableStartPops(['span', 'p', 'body'], 'table'), 2);
-    assert.equal(tableStartPops(['marquee', 'p', 'body'], 'table'), 0);
-  });
-  it('leaves a template, svg, math and a row written outside a table to htmlparser2', () => {
-    assert.equal(tableStartPops(['div', 'template', 'table'], 'tr'), null);
-    assert.equal(tableStartPops(['td', 'tr', 'table', 'svg'], 'tr'), null);
-    assert.equal(tableStartPops(['div', 'body'], 'td'), null);
-  });
-  it('closes a cell for an end tag of the row or row group a browser opened for it', () => {
-    assert.equal(impliedEndPops(['div', 'td', 'table'], 'tr'), 2);
-    assert.equal(impliedEndPops(['td', 'tr', 'table'], 'tbody'), 2);
-    assert.equal(impliedEndPops(['tr', 'table'], 'tbody'), 1);
-    assert.equal(impliedEndPops(['td', 'tr', 'table'], 'tr'), null);
-    assert.equal(impliedEndPops(['td', 'tr', 'thead', 'table'], 'tbody'), null);
-    assert.equal(impliedEndPops(['div', 'body'], 'tr'), null);
-  });
-  it('finds a row or cell start tag outside any table', () => {
-    assert.equal(strayTablePart(['div', 'body'], 'tr'), true);
-    assert.equal(strayTablePart(['div', 'table'], 'tr'), false);
-    assert.equal(strayTablePart(['div', 'body'], 'table'), false);
-  });
 });

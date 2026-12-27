@@ -66,14 +66,13 @@ describe('F-7cfc6c8a22: spans past the limit under an element that hides stop th
   it('1040 open spans after an open <div hidden> are an error of exit code 2, not a silent pass', () => {
     assert.throws(() => run(src(LEAD), src(para(1040)), strict), (err: unknown) => err instanceof RunError && /HTML nesting depth \d+ exceeds the limit of 1024 levels/.test(err.message));
   });
-  it('1030 spans are read as before: the text after the </div> is compared (control)', () => {
-    const r = run(src(LEAD), src(para(1030)), strict);
+  it('1000 spans are read: the text after the </div> is compared (control)', () => {
+    const r = run(src(LEAD), src(para(1000)), strict);
     assert.equal(r.summary.exitCode, 1, JSON.stringify(r.findings.map((f) => f.code)));
     assert.ok(r.findings.some((f) => f.code === 'BLOCK_ADDED'));
   });
-  it('1040 open spans with nothing hiding in front of the paragraph are read as before (control)', () => {
-    const r = run(src(LEAD), src(`Lead\n\np ${'<span>'.repeat(1040)} x\n`), offline);
-    assert.ok(r.summary.exitCode === 0 || r.summary.exitCode === 1);
+  it('1040 open spans with nothing hiding in front of the paragraph stop the run too (0.3.0)', () => {
+    assert.throws(() => run(src(LEAD), src(`Lead\n\np ${'<span>'.repeat(1040)} x\n`), offline), /HTML nesting depth \d+ exceeds the limit of 1024 levels/);
   });
 });
 

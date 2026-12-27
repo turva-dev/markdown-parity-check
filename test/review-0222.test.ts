@@ -182,15 +182,21 @@ describe('P06: inline raw HTML in Markdown that the HTML side leaves out is left
     assert.equal(exitOf('<main><p>Hello world</p></main>', 'Hello <button>CLICK</button> world\n'), 0);
   });
 
-  it('the same holds for a nav, a template, an svg, and an element with a left-out role', () => {
-    for (const tag of ['nav', 'template', 'svg', 'select', 'textarea', 'noscript', 'iframe']) {
+  it('the same holds for a template, an svg, and an element with a left-out role', () => {
+    for (const tag of ['template', 'svg', 'select', 'textarea', 'noscript', 'iframe']) {
       assert.equal(exitOf('<main><p>Hello world</p></main>', `Hello <${tag}>gone</${tag}> world\n`), 0, tag);
     }
     assert.equal(exitOf('<main><p>Hello world</p></main>', 'Hello <span role="navigation">gone</span> world\n'), 0);
   });
 
-  it('a nested form tag is ignored in a browser and the first closing form tag closes it', () => {
-    assert.equal(exitOf('<main><p>Hello c world</p></main>', 'Hello <form>a<form>b</form>c</form> world\n'), 0);
+  it('a nav ends the paragraph it stands in, so the text after it is a run of its own (0.3.0)', () => {
+    assert.equal(exitOf('<main><p>Hello <nav>gone</nav> world</p></main>', 'Hello <nav>gone</nav> world\n'), 0);
+    assert.equal(exitOf('<main><p>Hello world</p></main>', 'Hello <nav>gone</nav> world\n'), 1);
+  });
+
+  it('a form ends the paragraph too, a nested form tag is ignored and the first closing form tag closes it', () => {
+    assert.equal(exitOf('<main><p>Hello <form>a<form>b</form>c</form> world</p></main>', 'Hello <form>a<form>b</form>c</form> world\n'), 0);
+    assert.equal(exitOf('<main><p>Hello c world</p></main>', 'Hello <form>a<form>b</form>c</form> world\n'), 1);
     assert.equal(exitOf('<main><p>Hello world</p></main>', 'Hello <form>a<form>b</form>c</form> world\n'), 1);
   });
 
@@ -250,15 +256,13 @@ describe('P07: a hidden raw HTML wrapper that spans Markdown blocks hides what i
 
   it('wrappers nested deeper than the limit still stop the run', () => {
     const open = '<div hidden>\n\nx\n\n'.repeat(1100);
-    // Since 0.2.47 the wrapper work limit can stop a stack of this shape before the depth limit does: both are exit code 2.
-    assert.throws(() => check('<main><p>a</p></main>', open), /nesting depth|Raw HTML wrapper limit exceeded/);
+    assert.throws(() => check('<main><p>a</p></main>', open), /nesting depth/);
   });
 
-  it('a wrapper stack across blocks that stays under the work limit still stops on the depth limit', () => {
-    // One block leaves 1000 elements open and thirty more blocks add one each, so the depth passes
-    // 1024 while the wrapper work stays far below 2 MiB: the depth limit is what stops it.
+  it('a wrapper stack across blocks stops on the depth limit', () => {
+    // One block leaves 1000 elements open and thirty more blocks add one each. The body is one level more.
     const open = '<div hidden>'.repeat(1000) + '\n\nx\n\n' + '<div hidden>\n\nx\n\n'.repeat(30);
-    assert.throws(() => check('<main><p>a</p></main>', open), /nesting depth 1025 exceeds the limit/);
+    assert.throws(() => check('<main><p>a</p></main>', open), /nesting depth 1031 exceeds the limit/);
   });
 });
 
@@ -343,8 +347,7 @@ describe('0.2.22 follow-up F4: a self-closing left-out foreign element is a clos
       const markup = `Before <${tag}/>Buy</${tag}> after`;
       assert.equal(exitOf(`<main><p>${markup}</p></main>`, `${markup}\n`), 0, tag);
     }
-    // A nav closes an open paragraph in HTML, so it is compared with the markup directly inside the main.
-    assert.equal(exitOf('<main>Before <nav/>Buy</nav> after</main>', 'Before <nav/>Buy</nav> after\n'), 0);
+    assert.equal(exitOf('<main><p>Before <nav/>Buy</nav> after</p></main>', 'Before <nav/>Buy</nav> after\n'), 0);
     const attr = 'Before <button data-x=a/>Buy</button> after';
     assert.equal(exitOf(`<main><p>${attr}</p></main>`, `${attr}\n`), 0);
   });

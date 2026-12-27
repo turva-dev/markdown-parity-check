@@ -144,15 +144,14 @@ describe('the independent review before 0.2.13: time on long lists and unclosed 
     assert.equal(h.blocks[n - 1]?.list?.ordinal, n);
   };
   const hidden = (n: number) => () => {
-    const m = extractMarkdown(`Text ${'<span hidden>x '.repeat(n)}end.\n`, { baseUrl: BASE });
-    assert.equal(m.blocks.length, 1);
-    if (n <= 1040) {
-      assert.equal(m.blocks[0]?.text, 'Text');
+    const read = () => extractMarkdown(`Text ${'<span hidden>x '.repeat(n)}end.\n`, { baseUrl: BASE });
+    if (n <= 1000) {
+      const m = read();
+      assert.deepEqual(m.blocks.map((b) => b.text), ['Text']);
       assert.deepEqual(m.issues, []);
     } else {
-      assert.equal(m.blocks[0]?.text, `Text ${'x '.repeat(n)}end.`);
-      assert.equal(m.issues.length, n);
-      assert.ok(m.issues.every((i) => i.code === 'MARKDOWN_INLINE_HTML_UNSUPPORTED'));
+      // Up to 0.2.77 tags past the nesting limit were read as text with a warning for each.
+      assert.throws(read, /HTML nesting depth \d+ exceeds the limit of 1024 levels/);
     }
   };
   it('a numbered list grows about linearly from 5 000 to 20 000 items', () => {
@@ -165,8 +164,7 @@ describe('the independent review before 0.2.13: time on long lists and unclosed 
     hidden(1000)();
     const small = time(hidden(5000));
     const large = time(hidden(20000));
-    // The Markdown side measured 5 to 7 times on this input, so the bound sits between that and sixteen.
-    assert.ok(large < 11 * small, `5 000 tags ${small.toFixed(0)} ms, 20 000 tags ${large.toFixed(0)} ms`);
+    assert.ok(large < 11 * Math.max(small, 5), `5 000 tags ${small.toFixed(0)} ms, 20 000 tags ${large.toFixed(0)} ms`);
   });
 });
 

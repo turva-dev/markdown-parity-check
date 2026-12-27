@@ -21,12 +21,11 @@
 
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { Element, Text, type ParentNode } from 'domhandler';
-import { impliedEndPops, parseHtmlDocument } from '../src/endtag.js';
-import * as endtag from '../src/endtag.js';
+import { Element, type ParentNode } from 'domhandler';
 import { extractHtml } from '../src/html.js';
 import { extractMarkdown } from '../src/markdown.js';
 import { run, type RunOptions, type SourceInput } from '../src/run.js';
+import { FOREIGN_NODES, parseHtmlDocument } from '../src/tree.js';
 
 const opts: RunOptions = { strict: true, mode: 'offline' };
 const src = (body: string): SourceInput => ({ meta: { kind: 'file', bytes: body.length }, body, base: null });
@@ -267,8 +266,6 @@ describe('K4: a table or a table part in svg or math, Markdown raw blocks', () =
 });
 
 describe('the parser itself, item B', () => {
-  // FOREIGN_NODES is new in 0.2.55; read through the namespace, the file compiles against 0.2.54 too.
-  const foreignNodes = (endtag as unknown as { FOREIGN_NODES?: WeakSet<object> }).FOREIGN_NODES;
   const find = (n: ParentNode, name: string): Element | null => {
     for (const c of n.children) {
       if (c instanceof Element) {
@@ -280,31 +277,18 @@ describe('the parser itself, item B', () => {
     return null;
   };
   it('records the elements opened in svg or math, and no other', () => {
-    const doc = parseHtmlDocument('<body><div><math><tr><td>x</td></tr></math><svg><desc><p>y</p></desc></svg><table><tr><td>z', {}, true);
-    assert.ok(foreignNodes?.has(find(doc, 'math')!));
-    assert.ok(foreignNodes?.has(find(doc, 'tr')!), 'the tr in math');
-    assert.ok(foreignNodes?.has(find(doc, 'desc')!));
-    assert.ok(!foreignNodes?.has(find(doc, 'p')!), 'a p in a desc is HTML');
-    assert.ok(!foreignNodes?.has(find(doc, 'div')!));
-    assert.ok(!foreignNodes?.has(find(doc, 'table')!));
+    const doc = parseHtmlDocument('<body><div><math><tr><td>x</td></tr></math><svg><desc><p>y</p></desc></svg><table><tr><td>z');
+    assert.ok(FOREIGN_NODES.has(find(doc, 'math')!));
+    assert.ok(FOREIGN_NODES.has(find(doc, 'tr')!), 'the tr in math');
+    assert.ok(FOREIGN_NODES.has(find(doc, 'desc')!));
+    assert.ok(!FOREIGN_NODES.has(find(doc, 'p')!), 'a p in a desc is HTML');
+    assert.ok(!FOREIGN_NODES.has(find(doc, 'div')!));
+    assert.ok(!FOREIGN_NODES.has(find(doc, 'table')!));
   });
   it('nests a td after a td in math and a tr after a tr, where htmlparser2 closes the first', () => {
-    const doc = parseHtmlDocument('<body><math><td>a<td>b</math>', {}, true);
+    const doc = parseHtmlDocument('<body><math><td>a<td>b</math>');
     const outer = find(doc, 'td')!;
     assert.equal(find(outer, 'td')?.name, 'td');
-  });
-  const foreignAt = (n: number) => (i: number): number => (i < n ? 2 : 0);
-  // The third parameter is new in 0.2.55; the cast lets the file compile against 0.2.54, where the call ignores it.
-  const implied = impliedEndPops as (open: readonly string[], name: string, foreignAt?: (i: number) => number) => number | null;
-  it('counts the elements an end tag pops with svg or math open', () => {
-    assert.equal(implied(['svg', 'td', 'tr', 'table'], 'tbody', foreignAt(1)), 3);
-    assert.equal(implied(['g', 'svg', 'td', 'table'], 'tr', foreignAt(2)), 3);
-    assert.equal(implied(['tbody', 'math', 'td', 'tr', 'table'], 'tbody', foreignAt(2)), null);
-    assert.equal(implied(['tr', 'math', 'td', 'table'], 'tr', foreignAt(2)), null);
-  });
-  it('still ignores the end tag where nothing is told of the namespaces (control)', () => {
-    assert.equal(impliedEndPops(['svg', 'td', 'tr', 'table'], 'tbody'), null);
-    assert.equal(impliedEndPops(['td', 'tr', 'table'], 'tbody'), 2);
   });
 });
 
@@ -505,13 +489,16 @@ describe("Check round 10 of 0.2.55: the namespaces a browser gives svg and math,
   const cases: ['md' | 'html', string, string[], boolean][] = [
     ["html", "<span>a<noscript>ZQA1</span>ZQA2", [], false],
     ["html", "<g><noscript></g>ZQA3", [], false],
-    ["html", "<div><span><noscript></span></div>ZQA4", ["ZQA4"], true],
+    // A browser with scripts on reads the noscript as raw text to the end of the page, also Chromium 159 (2026-12-27).
+    ["html", "<div><span><noscript></span></div>ZQA4", [], false],
     ["html", "<svg><mi><title/><td><dialog/></td></mi><b>ZQB1", ["ZQB1"], true],
     ["html", "<svg><desc/><p>ZQB4</p></svg>", ["ZQB4"], false],
     ["html", "<svg><foreignObject/><div>ZQB6</div></svg>", ["ZQB6"], false],
     ["html", "<math><annotation-xml encoding=\"text/html\"/><div hidden></div>ZQB7", ["ZQB7"], true],
-    ["html", "<svg><foreignObject><math></foreignObject><table>ZQC1", [], true],
-    ["html", "<annotation-xml encoding=\"text/html\"><svg><foreignObject><math></foreignObject></annotation-xml>ZQC3", [], true],
+    // Chromium 159 shows ZQC1, measured 2026-12-27.
+    ["html", "<svg><foreignObject><math></foreignObject><table>ZQC1", ["ZQC1"], false],
+    // Browsers disagree, measured 2026-12-27: Firefox shows ZQC3, as the tool does, and Chromium and WebKit do not.
+    ["html", "<annotation-xml encoding=\"text/html\"><svg><foreignObject><math></foreignObject></annotation-xml>ZQC3", ["ZQC3"], false],
     ["html", "<svg><desc><thead><b><p hidden></b></p></thead></desc><p hidden></p>ZQD1", ["ZQD1"], true],
     ["html", "<svg><desc><b><p></b>ZQD2</p></desc></svg>ZQD3", ["ZQD3"], false],
     ["html", "<svg><desc><b><div hidden></b></div></desc><p>ZQD4", ["ZQD4"], false],

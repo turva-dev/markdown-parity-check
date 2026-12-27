@@ -12,7 +12,6 @@ import { CliError, parseCliArgs } from '../src/cli.js';
 import * as core from '../src/core.js';
 import { FetchError, fetchUrl } from '../src/fetch.js';
 import { extractHtml } from '../src/html.js';
-import { MAX_RAW_WRAPPER_WORK } from '../src/markdown.js';
 import { run, RunError, type SourceInput } from '../src/run.js';
 import { CLI, ROOT } from './helpers.js';
 import { MD_PAGE, startHarness, type Harness } from './harness.js';
@@ -66,7 +65,6 @@ describe('README option ranges and defaults', () => {
     assert.match(README, new RegExp(`Up to ${spaced(core.MAX_ALIGNMENT_PAIRS)} block pairs`));
     assert.match(README, new RegExp(`more than ${spaced(core.MAX_SIMILARITY_CANDIDATES)} similar block pairs`));
     assert.match(README, new RegExp(`more than ${core.MAX_NESTING_DEPTH} levels deep`));
-    assert.match(README, new RegExp(`more than ${spaced(MAX_RAW_WRAPPER_WORK)} characters in one document`));
     assert.match(SECURITY, new RegExp(`at most ${spaced(core.MAX_ALIGNMENT_PAIRS)}`));
     assert.equal(core.DEFAULT_LIMITS.maxAlignmentPairs, core.MAX_ALIGNMENT_PAIRS);
     assert.equal(core.DEFAULT_LIMITS.maxSimilarityCandidates, core.MAX_SIMILARITY_CANDIDATES);
@@ -214,6 +212,73 @@ describe('library claims', () => {
     );
     assert.match(README, /a value of 2 000 000 made the pairing step stop/);
     assert.match(SECURITY, /a limit of 2 000 000 made the pairing step stop/);
+  });
+});
+
+describe('README sentences about the limits and the reading of 0.3.0', () => {
+  const page = (body: string, head = ''): string => `<!doctype html><html><head><title>t</title>${head}</head><body><main>${body}</main></body></html>`;
+  const compare = (html: string, markdown: string): void => { run(file(html), file(markdown), { strict: false, mode: 'offline' }); };
+  const stops = (html: string, markdown: string, message: RegExp): void => {
+    assert.throws(() => compare(html, markdown), (e: unknown) => e instanceof RunError && message.test(e.message), String(message));
+  };
+  it('counts the elements that the source writes and none that the parser adds', () => {
+    assert.match(README, /in an HTML page the `html` and `body` tags are two of the 1024 levels, and a `tbody` that only the parser adds is none\./);
+    const nested = (open: string, n: number): string => `<!doctype html><html><body>${open}${'<div>'.repeat(n)}x`;
+    assert.doesNotThrow(() => compare(nested('', 1022), 'x\n'));
+    stops(nested('', 1023), 'x\n', /HTML nesting depth 1025 exceeds the limit of 1024 levels/);
+    assert.doesNotThrow(() => compare(nested('<table><tr><td>', 1019), '| x |\n|---|\n'));
+    stops(nested('<table><tr><td>', 1020), 'x\n', /HTML nesting depth 1025 exceeds/);
+  });
+  it('counts an element that a paragraph leaves open, a span included', () => {
+    assert.match(README, /an element that a block or a paragraph leaves open counts for as long as it stays open/);
+    assert.doesNotThrow(() => compare(page('<p>x</p>'), `${'<span>'.repeat(1023)}x\n`));
+    stops(page('<p>x</p>'), `${'<span>'.repeat(1024)}x\n`, /HTML nesting depth 1025 exceeds/);
+  });
+  it('stops at more than 300 000 inline marks, where a run and a code span are one mark and a code block is none', () => {
+    assert.match(README, /more than 300 000 inline marks in its running text\. Code blocks, blocks of raw HTML and link targets are not counted/);
+    assert.doesNotThrow(() => compare(page('<p>x</p>'), `<div>${'<br>'.repeat(300_001)}</div>\n\nx\n`));
+    assert.doesNotThrow(() => compare(page('<p>x</p>'), `x <i title="${'<'.repeat(300_001)}">y</i>\n`));
+    stops(page('<p>x</p>'), `x ${'~'.repeat(300_001)}\n`, /more than 300000 inline marks/);
+    const read = (markdown: string): void => { compare(page('<p>x</p>'), markdown); };
+    assert.doesNotThrow(() => read(`${'___a '.repeat(300_000)}\n`));
+    assert.doesNotThrow(() => read(`${'`[[[[` '.repeat(300_000)}\n`));
+    assert.doesNotThrow(() => read(`\`\`\`\n${'[[[[\n'.repeat(100_000)}\`\`\`\n`));
+    stops(page('<p>x</p>'), `${'___a '.repeat(300_000)}_\n`, /more than 300000 inline marks/);
+  });
+  it('stops at more than 1 000 000 filled table cells', () => {
+    assert.match(README, /When a document needs more than 1 000 000 of them, the extraction stops with exit code 2\./);
+    const table = (rows: number): string => `|${'a|'.repeat(1001)}\n|${'-|'.repeat(1001)}\n${'|b|\n'.repeat(rows)}`;
+    assert.doesNotThrow(() => compare(page('<p>x</p>'), table(1000)));
+    stops(page('<p>x</p>'), table(1001), /leave out more than 1000000 cells/);
+  });
+  it('opens formatting elements again up to 100 000 times in a short document', () => {
+    assert.match(README, /do that more than 100 000 times, the extraction stops with exit code 2\. A document of more than 100 000 characters may do it once for each of its characters, up to 1 000 000 times\./);
+    // 400 different b elements left open, and each later paragraph opens all of them again.
+    const open = `<p>${Array.from({ length: 400 }, (_, i) => `<b id=${i}>`).join('')}`;
+    assert.doesNotThrow(() => compare(page(`${open}${'<p>x'.repeat(249)}`), 'x\n'));
+    stops(page(`${open}${'<p>x'.repeat(251)}`), 'x\n', /opens them again more than 100000 times/);
+  });
+  it('leaves a script element out that the tag filter of GitHub would show as text', () => {
+    assert.match(README, /shows a `<script>` tag as text, and the tool leaves the `script` element out\./);
+    assert.deepEqual(codes(page('<p>a b</p>'), 'a <script>x</script> b\n'), []);
+  });
+  it('shows the paragraph of the one foreign shape the README names, as Firefox does', () => {
+    const shape = '<svg><math><foreignObject><math></foreignObject><p>x';
+    assert.ok(README.includes(`In \`${shape}\` Chromium and WebKit keep`));
+    assert.deepEqual(extractHtml(`<body><main>${shape}`).blocks.map((b) => b.text), ['x']);
+  });
+  it('resolves links as if the page declared no base when its base is a data: or javascript: address', () => {
+    assert.match(README, /relative links are resolved as if the page declared no base\./);
+    for (const base of ['data:text/plain,x', 'javascript:void(0)']) {
+      const html = page('<p><a href="y">k</a></p>', `<base href="${base}"><base href="https://other.example/">`);
+      assert.equal(extractHtml(html, { baseUrl: 'https://example.com/d/' }).blocks[0]?.links[0]?.resolved, 'https://example.com/d/y');
+    }
+  });
+  it('names front matter modes and hides the document of a hidden body tag', () => {
+    assert.match(README, /`frontMatter` is `keep` or `strip`, and `run` throws a `RunError` for any other string\./);
+    assert.throws(() => run(file(page('<p>x</p>')), file('x\n'), { strict: false, mode: 'offline', frontMatter: 'none' as 'keep' }), RunError);
+    assert.match(README, /so `<body hidden>` hides the whole document\./);
+    stops(page('<p>x</p>'), 'x\n\n<body hidden>\n', /Markdown content is empty/);
   });
 });
 

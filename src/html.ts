@@ -1,11 +1,13 @@
-// HTML main-content extraction into the shared block model. Uses htmlparser2 (parsing) and css-select
-// (selectors). No JavaScript is executed; dynamic pages are compared as served.
+// HTML main-content extraction into the shared block model. Uses parse5 (tree.ts) and css-select (selectors). The page
+// and the HTML that render.ts writes for the Markdown are both read here. No JavaScript is executed; dynamic pages are
+// compared as served.
 
-import { FOREIGN_NODES, FOREIGN_NS, parseHtmlDocument, ParseDepthStop } from './endtag.js';
-import { selectAll, selectOne } from 'css-select';
-import { Element, Text, type AnyNode, type ChildNode, type Document, type ParentNode } from 'domhandler';
+import { FOREIGN_NODES, FOREIGN_NS, parseHtmlDocument, ParseDepthStop, ParseReopenStop, REOPENED_NODES } from './tree.js';
+import type { RawBlock, Rendered } from './render.js';
+import { selectAll } from 'css-select';
+import { Comment, Element, Text, type AnyNode, type ChildNode, type Document, type ParentNode } from 'domhandler';
 import type { Block, Extraction, ExtractionIssue, Link, ListInfo } from './model.js';
-import { extractNumbers, looseNormalize, markBaseMaskedLinks, maskEnteredValue, normalizeCode, redactText, resolveHref, shownField, shownNormalize, stripControlChars, strictNormalize } from './normalize.js';
+import { excerpt, extractNumbers, LinkTotalError, looseNormalize, markBaseMaskedLinks, maskEnteredValue, MAX_LINK_TARGET_TOTAL, normalizeCode, redactText, resolveHref, shownField, shownNormalize, stripControlChars, strictNormalize } from './normalize.js';
 
 export interface HtmlExtractOptions {
   /** Opt-in component semantics. The default keeps generic HTML visibility rules. */
@@ -20,17 +22,10 @@ export interface HtmlExtractOptions {
   shownBase?: string;
   /** Deepest element nesting accepted, counted from the document root. Default MAX_NESTING_DEPTH. */
   maxDepth?: number;
-  /** Internal, set only by the Markdown extractor for a raw HTML block wrapped in a synthetic <body> (not part of the
-   * public API in core.ts): a stray </body> or </html> end tag is ignored, as a browser ignores it in body mode, and a
-   * header or footer directly under the wrapper is content and not page chrome (0.2.51, F10 of the outside review of
-   * 2026-12-05). */
-  fragment?: boolean;
-  /** Internal, with fragment: a table part's start tag outside any table is dropped, as on a page (0.2.54). The Markdown
-   * extractor sets it where the raw block is read with every element still open around it, or with no table open. */
-  dropStrayParts?: boolean;
-  /** Internal, with fragment: end offset in `source` of the synthetic wrapper prefix written by markdown.ts so a held
-   * `<table>` from that prefix stays hidden with its foster-parented content inside its detached hidden ancestor. */
-  heldPrefixEnd?: number;
+  /** Internal, set only by the Markdown extractor (not part of the public API in core.ts): the source is the HTML that
+   * render.ts wrote for a Markdown document. Its body is the content whatever it holds, a header or footer directly under
+   * it is content and not page chrome, and lines and masked links are those of the Markdown. */
+  rendered?: Rendered;
 }
 
 export class HtmlExtractError extends Error {
@@ -60,20 +55,24 @@ function capValue(s: string, n = 120): string {
 export const MAX_NESTING_DEPTH = 1024;
 
 /** Deepest element nesting under a node, counted with an explicit stack so the count itself cannot
- * exhaust the call stack. */
-export function nestingDepth(node: ParentNode): number {
+ * exhaust the call stack. An element that the parser added (html, head, body or tbody with no tag in the source, which has
+ * no startIndex) is no level, so a page that leaves these tags out has the same limit as before (0.3.0). `uncounted`
+ * names further elements by their start offset. */
+export function nestingDepth(node: ParentNode, uncounted?: ReadonlySet<number>): number {
   let max = 0;
-  const stack: Array<[ChildNode, number]> = node.children.map((c) => [c, 1]);
+  const stack: Array<[ChildNode, number]> = node.children.map((c) => [c, 0]);
   while (stack.length > 0) {
-    const [n, d] = stack.pop()!;
+    const [n, above] = stack.pop()!;
     if (!(n instanceof Element)) continue;
+    const d = n.startIndex === null || uncounted?.has(n.startIndex) ? above : above + 1;
     if (d > max) max = d;
-    for (const c of n.children) stack.push([c, d + 1]);
+    for (const c of n.children) stack.push([c, d]);
   }
   return max;
 }
 
-const SKIP_TAGS = new Set(['script', 'style', 'noscript', 'template', 'nav', 'iframe', 'svg', 'canvas', 'object', 'embed', 'map', 'form', 'button', 'input', 'select', 'textarea', 'dialog']);
+// title, noembed and noframes hold text that no browser shows, wherever they stand (0.3.0).
+const SKIP_TAGS = new Set(['script', 'style', 'noscript', 'noembed', 'noframes', 'title', 'template', 'nav', 'iframe', 'svg', 'canvas', 'object', 'embed', 'map', 'form', 'button', 'input', 'select', 'textarea', 'dialog']);
 function isSkippedTag(el: Element): boolean {
   if (!SKIP_TAGS.has(el.name)) return false;
   const ns = FOREIGN_NS.get(el) ?? 0;
@@ -102,18 +101,13 @@ function hasSkippedRole(role: string | undefined): boolean {
   }
   return false;
 }
-/** Whether an opening tag starts a subtree this extraction leaves out: the tag and role lists of isSkipped. The
- * Markdown side asks it for inline raw HTML, so a button or a script in a Markdown paragraph is left out the way
- * it is in an HTML paragraph (0.2.22, found by an outside review 2026-10-02). */
-export function opensExcludedSubtree(name: string, attribs: Record<string, string>, ns = 0): boolean {
-  if (SKIP_TAGS.has(name) && (ns === 0 || (name === 'svg' && ns === 1))) return true;
-  return hasSkippedRole(attribs['role']);
-}
-export const BLOCK_TAGS = new Set(['address', 'article', 'aside', 'blockquote', 'details', 'summary', 'dd', 'dl', 'dt', 'div', 'fieldset', 'figcaption', 'figure', 'footer', 'header', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hgroup', 'hr', 'li', 'main', 'ol', 'p', 'pre', 'section', 'table', 'ul', 'body', 'html', 'center', 'tr', 'td', 'th', 'thead', 'tbody', 'tfoot', 'caption']);
+const BLOCK_TAGS = new Set(['address', 'article', 'aside', 'blockquote', 'details', 'summary', 'dd', 'dl', 'dt', 'div', 'fieldset', 'figcaption', 'figure', 'footer', 'header', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hgroup', 'hr', 'li', 'main', 'ol', 'p', 'pre', 'section', 'table', 'ul', 'body', 'html', 'center', 'tr', 'td', 'th', 'thead', 'tbody', 'tfoot', 'caption', 'menu', 'dir']);
+/** The elements a browser shows as a list. menu and the old dir are bulleted lists like ul (0.3.0). */
+const LIST_TAGS = new Set(['ul', 'ol', 'menu', 'dir']);
 /** Whether an element is a block of the extraction. A tr, td, th, caption or row group in svg or math is none (0.2.55):
  * a browser reads it as an element of that namespace, which is no part of a table and no block, so its text stays in the
  * run around it. */
-export function isBlockEl(el: Element): boolean {
+function isBlockEl(el: Element): boolean {
   return BLOCK_TAGS.has(el.name) && !(TABLE_PART_TAGS.has(el.name) && FOREIGN_NODES.has(el));
 }
 const HEADING_RE = /^h([1-6])$/;
@@ -135,31 +129,76 @@ interface Ctx {
   segments: Map<Element, string>;
   /** The depth, the path head and the short path of each element a path was asked for, and of its ancestors (pathOf). */
   paths: Map<Element, PathInfo>;
-  /** What a browser shows in front of each table the page hides, computed once per table (hiddenTableFoster). */
-  fosterOfHidden: Map<Element, ChildNode[]>;
-  /** The rows, cells and other table parts that stand inside content moved out of a hidden table: the browser puts them
-   * back into that table, so they stay hidden (hiddenTableFoster). */
-  hiddenParts: Set<Element>;
   /** Coverage issues found deep in the walk (a spanned table, a reversed list); shares the array extractHtml
    * returns, the way pickRoot already pushes EXTRACTION_MULTIPLE_ROOTS into it (0.2.16). */
   issues: ExtractionIssue[];
-  /** End offset in `source` of markdown.ts's synthetic wrapper prefix (0 outside fragment mode). */
-  heldPrefixEnd: number;
+  /** The Markdown that `source` was rendered from, when it was (HtmlExtractOptions.rendered). */
+  rendered: Rendered | null;
+  /** The resolved form of each link target, so a target that thousands of links repeat is resolved once (0.3.0). */
+  resolved: Map<string, string | null>;
+  /** Whether an element holds a block, computed once per element (holdsBlock). */
+  holds: Map<Element, boolean>;
+  /** The characters of the link targets and link texts read so far, against MAX_LINK_TARGET_TOTAL (addLink). */
+  linkChars: number;
+}
+
+/** The index of the last entry that starts at or before `at`, or -1. */
+function lastAtOrBefore<T>(list: readonly T[], at: number, startOf: (entry: T) => number): number {
+  let lo = -1;
+  let hi = list.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (startOf(list[mid]!) <= at) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
+}
+
+/** Where a node starts in the source. In rendered Markdown a text that runs on from the line break in front of it starts
+ * at its first character that is no white space, because the break belongs to the block before. */
+function startOf(ctx: Ctx, node: AnyNode): number | null {
+  let at = node.startIndex;
+  if (at === null || at < 0) return null;
+  if (ctx.rendered !== null && node instanceof Text) {
+    const end = node.endIndex ?? at;
+    const first = at;
+    while (at < end && isSpace(ctx.source.charCodeAt(at))) at++;
+    if (at === end && isSpace(ctx.source.charCodeAt(at))) return first;
+  }
+  return at;
+}
+const isSpace = (c: number): boolean => c === 0x20 || (c >= 0x09 && c <= 0x0d);
+
+function lineAt(ctx: Ctx, at: number): number {
+  return lastAtOrBefore(ctx.lineStarts, at, (start) => start) + 1;
 }
 
 function lineOf(ctx: Ctx, node: AnyNode): number | undefined {
-  const idx = node.startIndex;
-  if (idx === null || idx === undefined || idx < 0) return undefined;
-  // Binary search over line start offsets.
-  let lo = 0;
-  let hi = ctx.lineStarts.length - 1;
-  while (lo < hi) {
-    const mid = (lo + hi + 1) >> 1;
-    if ((ctx.lineStarts[mid] ?? 0) <= idx) lo = mid;
-    else hi = mid - 1;
-  }
-  return lo + 1;
+  const at = startOf(ctx, node);
+  if (at === null) return undefined;
+  if (ctx.rendered === null) return lineAt(ctx, at);
+  const { stretches } = ctx.rendered;
+  const stretch = stretches[lastAtOrBefore(stretches, at, (s) => s.start)];
+  if (stretch === undefined || stretch.line === undefined || !stretch.raw) return stretch?.line;
+  return stretch.line + lineAt(ctx, at) - lineAt(ctx, stretch.start);
 }
+
+/** The raw HTML block of the Markdown that a node starts in. */
+function rawBlockOf(ctx: Ctx, node: AnyNode): RawBlock | undefined {
+  if (ctx.rendered === null || ctx.rendered.raws.length === 0) return undefined;
+  const at = startOf(ctx, node);
+  if (at === null) return undefined;
+  const raw = ctx.rendered.raws[lastAtOrBefore(ctx.rendered.raws, at, (r) => r.start)];
+  return raw !== undefined && at < raw.end ? raw : undefined;
+}
+
+/** Records that the extraction read a piece of visible text, for the report on the raw HTML of a Markdown document. */
+function noteText(ctx: Ctx, node: AnyNode, text: string): void {
+  if (ctx.rendered !== null && text.trim() !== '') rawBlockOf(ctx, node)?.texts.push(text);
+}
+
+/** The most characters of an element name that a path shows. A custom element can have a name as long as the page. */
+const PATH_NAME = 64;
 
 /** An element's place for pathOf: its depth (the root, or the top of the tree, is 1), its ancestor at depth PATH_HEAD
  * (itself when it is not that deep), and its whole path when that is at most PATH_HEAD + PATH_TAIL + 1 segments. */
@@ -231,8 +270,9 @@ function segment(ctx: Ctx, el: Element): string {
   if (known !== undefined) return known;
   const siblings = el.parent ? el.parent.children : [el];
   const same = siblings.filter((c): c is Element => c instanceof Element && c.name === el.name);
-  same.forEach((c, i) => ctx.segments.set(c, same.length > 1 ? `${c.name}:nth-of-type(${i + 1})` : c.name));
-  return ctx.segments.get(el) ?? el.name;
+  const name = el.name.length > PATH_NAME ? `${el.name.slice(0, PATH_NAME)}(${el.name.length - PATH_NAME} more characters)` : el.name;
+  same.forEach((c, i) => ctx.segments.set(c, same.length > 1 ? `${name}:nth-of-type(${i + 1})` : name));
+  return ctx.segments.get(el) ?? name;
 }
 
 // The class names of each element, split once. hasClass runs on every ancestor of every block of a Starlight page,
@@ -281,16 +321,21 @@ function hiddenAttr(el: Element): boolean {
  * and aria-hidden were applied here, so the text of a button, template or nav inside a pre was still code while
  * the same element in a paragraph was left out (found by an outside review 2026-10-02).
  */
-function visibleCode(nodes: ChildNode[], profile: 'generic' | 'starlight' = 'generic'): string {
+function visibleCode(nodes: ChildNode[], profile: 'generic' | 'starlight' = 'generic', seen?: (node: Text) => void): string {
   let out = '';
   for (const node of nodes) {
-    if (node instanceof Text) out += node.data;
+    if (node instanceof Text) {
+      out += node.data;
+      seen?.(node);
+    }
     // The root argument only matters for header and footer directly under body, which cannot occur inside a pre.
     else if (node instanceof Element && !isSkipped(node, node, profile)) {
       // A visible <br> is a line break in a pre; up to 0.2.21 it contributed nothing, so two lines read as one
       // joined word (0.2.22, found by an outside review 2026-10-02).
       if (node.name === 'br') out += '\n';
-      else out += visibleCode(node.children, profile);
+      // The Starlight profile reads an iframe by its title (iframeLink). What stands between its tags is shown by no
+      // browser, inside a pre neither (0.3.0).
+      else if (node.name !== 'iframe' || FOREIGN_NODES.has(node)) out += visibleCode(node.children, profile, seen);
     }
   }
   return out;
@@ -308,8 +353,9 @@ function isSkipped(el: Element, root: Element, profile: 'generic' | 'starlight' 
     && el.parent instanceof Element && el.parent.name === 'figcaption'
     && ancestor(el, (node) => hasClass(node, 'expressive-code'))) return true;
   // header/footer are page chrome only when they sit directly under body (or the html root), not inside an
-  // article, where they usually carry metadata that belongs to the content.
-  if ((el.name === 'header' || el.name === 'footer') && el.parent instanceof Element && (el.parent.name === 'body' || el.parent.name === 'html')) {
+  // article, where they usually carry metadata that belongs to the content. An element of math that is called html or
+  // body is no page (0.3.0).
+  if ((el.name === 'header' || el.name === 'footer') && el.parent instanceof Element && (el.parent.name === 'body' || el.parent.name === 'html') && !FOREIGN_NODES.has(el.parent)) {
     return el !== root;
   }
   return false;
@@ -330,32 +376,30 @@ function inlineText(ctx: Ctx, node: ChildNode, run: InlineRun): void {
   if (node instanceof Text) {
     if (run.firstNode === null && node.data.trim() !== '') run.firstNode = node;
     run.text += node.data;
+    noteText(ctx, node, node.data);
     return;
   }
   if (!(node instanceof Element)) return;
-  if (skippedHere(ctx, node)) {
-    // A table the page hides still shows what a browser moves out in front of it (0.2.52, T1 of Tek-958).
-    if (node.name === 'table') for (const f of hiddenTableFoster(ctx, node)) inlineText(ctx, f, run);
-    // So does a row group or a row it hides in a table read as inline text.
-    else if (LEVEL_CHILD_TAGS.has(node.name) && !FOREIGN_NODES.has(node) && !ctx.hiddenParts.has(node) && closestTable(node) !== null) {
-      for (const f of fosterOf(ctx, node.children, LEVEL_CHILD_TAGS.get(node.name)!, true)) inlineText(ctx, f, run);
-    }
-    return;
-  }
-  if (run.firstNode === null) run.firstNode = node;
+  if (isSkipped(node, ctx.root, ctx.profile)) return;
+  if (run.firstNode === null && !REOPENED_NODES.has(node)) run.firstNode = node;
   if (node.name === 'br') {
     run.text += ' ';
     return;
   }
   if (node.name === 'img') {
     const alt = node.attribs['alt'];
-    if (alt && alt.trim()) run.text += ` ${alt} `;
+    if (alt && alt.trim()) {
+      run.text += ` ${alt} `;
+      noteText(ctx, node, alt);
+    }
     return;
   }
+  // Read as inline text, the panels that are not shown would drop out with no trace (0.3.0).
+  if (isStarlightTabs(ctx, node)) throw new HtmlExtractError('Starlight tabs inside a heading, a table cell or inline text cannot be compared.');
   if (ctx.profile === 'starlight' && node.name === 'iframe') {
     const link = iframeLink(node);
     if (link) {
-      run.links.push({ text: strictNormalize(link.title), ...shownField(link.title), rawHref: link.src, resolved: resolveHref(link.src, ctx.base) });
+      run.links.push(makeLink(ctx, link.title, link.src));
       run.text += link.title;
     }
     return;
@@ -363,9 +407,10 @@ function inlineText(ctx: Ctx, node: ChildNode, run: InlineRun): void {
   if (node.name === 'a' && node.attribs['href'] !== undefined) {
     const inner = newRun();
     for (const child of node.children) inlineText(ctx, child, inner);
-    const raw = node.attribs['href'] ?? '';
-    run.links.push({ text: strictNormalize(inner.text), ...shownField(inner.text), rawHref: raw, resolved: resolveHref(raw, ctx.base) });
-    run.links.push(...inner.links);
+    const link = makeLink(ctx, inner.text, hrefOf(ctx, node));
+    if (node.startIndex !== null && ctx.rendered?.maskedLinks.has(node.startIndex)) link.masked = true;
+    run.links.push(link);
+    for (const l of inner.links) run.links.push(l);
     run.text += inner.text;
     return;
   }
@@ -374,12 +419,44 @@ function inlineText(ctx: Ctx, node: ChildNode, run: InlineRun): void {
   if (isBlockEl(node)) run.text += ' ';
 }
 
+/** The written target of a link: the attribute, or for a link of the Markdown the target that render.ts keeps apart. */
+function hrefOf(ctx: Ctx, a: Element): string {
+  return (a.startIndex !== null ? ctx.rendered?.linkTargets.get(a.startIndex) : undefined) ?? a.attribs['href'] ?? '';
+}
+
+/** The target of a link, resolved once per written form. */
+function resolved(ctx: Ctx, rawHref: string): string | null {
+  let target = ctx.resolved.get(rawHref);
+  if (target === undefined) {
+    target = resolveHref(rawHref, ctx.base);
+    ctx.resolved.set(rawHref, target);
+  }
+  return target;
+}
+
+/** Counts a link against MAX_LINK_TARGET_TOTAL while the document is read (0.3.0). Up to 0.2.77 the links were counted
+ * when all of them had been made, so a page whose links pass the limit many times over could use up the memory first,
+ * and a written target that resolves to a shorter one was not counted. The longer of the two counts. */
+function countLink(ctx: Ctx, textLength: number, rawHref: string, target: string | null): void {
+  ctx.linkChars += textLength + Math.max(rawHref.length, target?.length ?? 0);
+  if (ctx.linkChars > MAX_LINK_TARGET_TOTAL) throw new LinkTotalError();
+}
+
+function makeLink(ctx: Ctx, text: string, rawHref: string): Link {
+  const target = resolved(ctx, rawHref);
+  countLink(ctx, text.length, rawHref, target);
+  return { text: strictNormalize(text), ...shownField(text), rawHref, resolved: target };
+}
+
 function pushBlock(ctx: Ctx, partial: Omit<Block, 'loose' | 'numbers' | 'location'>, node: AnyNode, pathEl: Element): void {
+  const raw = rawBlockOf(ctx, node);
+  if (raw !== undefined) raw.blocks++;
   const block: Block = {
     ...partial,
     loose: looseNormalize(partial.text),
     numbers: extractNumbers(partial.text),
-    location: { line: lineOf(ctx, node), path: pathOf(ctx, pathEl), blockIndex: ctx.blocks.length },
+    // A Markdown document has no element path that its author would recognize.
+    location: { line: lineOf(ctx, node), ...(ctx.rendered === null ? { path: pathOf(ctx, pathEl) } : {}), blockIndex: ctx.blocks.length },
   };
   ctx.blocks.push(block);
 }
@@ -402,12 +479,42 @@ function flushRun(ctx: Ctx, run: InlineRun, container: Element, type: 'paragraph
 function isBlockAnchor(ctx: Ctx, el: Element): boolean {
   if (el.name !== 'a' || el.attribs['href'] === undefined) return false;
   if (isSkipped(el, ctx.root, ctx.profile)) return false;
-  return el.children.some((c) => c instanceof Element && isBlockEl(c) && !isSkippedTag(c) && !isSkipped(c, ctx.root, ctx.profile));
+  return holdsBlock(ctx, el);
 }
 
-function hasBlockChild(ctx: Ctx, el: Element): boolean {
-  return el.children.some((c) => c instanceof Element && ((isBlockEl(c) && !isSkippedTag(c)) || isBlockAnchor(ctx, c)));
+/** Whether a block that is not left out stands in the element, as a child or inside inline elements only (0.3.0). */
+function holdsBlock(ctx: Ctx, el: Element): boolean {
+  let holds = ctx.holds.get(el);
+  if (holds === undefined) {
+    holds = el.children.some((c) => c instanceof Element && !isSkipped(c, ctx.root, ctx.profile) && (isBlockEl(c) || isStarlightTabs(ctx, c) || holdsBlock(ctx, c)));
+    ctx.holds.set(el, holds);
+  }
+  return holds;
 }
+
+/** The children of an element as its container reads them: an inline element that holds a block, such as a <b> that was
+ * left open in front of a list or a custom element around one, is a plain wrapper, and its own children stand in its
+ * place (0.3.0). Up to 0.2.77 the page side read all the text in such an element as one paragraph. A link keeps its
+ * element, because walkBlockAnchor puts the link on each block. */
+function contents(ctx: Ctx, el: Element): ChildNode[] {
+  const isWrapper = (c: ChildNode): c is Element =>
+    c instanceof Element && !isBlockEl(c) && !isStarlightTabs(ctx, c) && !(c.name === 'a' && c.attribs['href'] !== undefined) && !isSkipped(c, ctx.root, ctx.profile) && holdsBlock(ctx, c);
+  if (!el.children.some(isWrapper)) return el.children;
+  const out: ChildNode[] = [];
+  const add = (nodes: ChildNode[]): void => {
+    for (const c of nodes) {
+      if (isWrapper(c)) add(c.children);
+      else out.push(c);
+    }
+  };
+  add(el.children);
+  return out;
+}
+
+function isStarlightTabs(ctx: Ctx, el: Element): boolean {
+  return ctx.profile === 'starlight' && el.name === 'starlight-tabs';
+}
+
 
 /** Walks the children of a block anchor as blocks, then records the anchor's link on every block that came out of
  * it, with that block's own text as the link text, so a heading stays a heading of its depth and a paragraph a
@@ -415,34 +522,30 @@ function hasBlockChild(ctx: Ctx, el: Element): boolean {
 function walkBlockAnchor(ctx: Ctx, a: Element): void {
   const start = ctx.blocks.length;
   walk(ctx, a);
-  const rawHref = a.attribs['href'] ?? '';
-  const resolved = resolveHref(rawHref, ctx.base);
+  const rawHref = hrefOf(ctx, a);
+  const target = resolved(ctx, rawHref);
+  const masked = a.startIndex !== null && ctx.rendered?.maskedLinks.has(a.startIndex) === true;
   for (let i = start; i < ctx.blocks.length; i++) {
     const block = ctx.blocks[i]!;
-    block.links.unshift({ text: strictNormalize(block.text), ...(block.shown !== undefined ? { shown: block.shown } : {}), rawHref, resolved });
+    countLink(ctx, block.text.length, rawHref, target);
+    block.links.unshift({ text: strictNormalize(block.text), ...(block.shown !== undefined ? { shown: block.shown } : {}), rawHref, resolved: target, ...(masked ? { masked } : {}) });
   }
 }
 
 /** In a list item, a link whose only content is one plain paragraph is the item's own text, as before: the item
  * stays a listItem and the link text is the paragraph text. Any other block anchor is a block child of the item. */
 function isParagraphOnlyAnchor(ctx: Ctx, a: Element): boolean {
-  const meaningful = a.children.filter((c) => !(c instanceof Text && c.data.trim() === '') && !(c instanceof Element && isSkipped(c, ctx.root, ctx.profile)));
+  const meaningful = contents(ctx, a).filter((c) => !(c instanceof Text && c.data.trim() === '') && !(c instanceof Element && isSkipped(c, ctx.root, ctx.profile)));
   const only = meaningful.length === 1 ? meaningful[0] : null;
-  return only instanceof Element && only.name === 'p' && !hasBlockChild(ctx, only);
+  return only instanceof Element && only.name === 'p' && !holdsBlock(ctx, only);
 }
 
-function walk(ctx: Ctx, el: Element): void {
-  walkNodes(ctx, el.children, el);
-}
-
-/** The container walk over a list of nodes that need not be the children of one element (handleTable reads the content
- * a browser moves out of a table this way). `container` names the element the paragraphs belong to. */
-function walkNodes(ctx: Ctx, nodes: ChildNode[], container: Element): void {
+function walk(ctx: Ctx, container: Element): void {
   // A container: inline runs between block children become paragraphs; block children recurse.
   let run = newRun();
-  for (const child of withFoster(ctx, nodes)) {
-    if (child instanceof Element && skippedHere(ctx, child)) continue;
-    if (child instanceof Element && (isBlockEl(child) || isBlockAnchor(ctx, child) || (ctx.profile === 'starlight' && child.name === 'starlight-tabs'))) {
+  for (const child of contents(ctx, container)) {
+    if (child instanceof Element && isSkipped(child, ctx.root, ctx.profile)) continue;
+    if (child instanceof Element && (isBlockEl(child) || isBlockAnchor(ctx, child) || isStarlightTabs(ctx, child))) {
       flushRun(ctx, run, container);
       run = newRun();
       handleBlock(ctx, child);
@@ -458,7 +561,7 @@ function handleBlock(ctx: Ctx, el: Element): void {
     walkBlockAnchor(ctx, el);
     return;
   }
-  if (ctx.profile === 'starlight' && el.name === 'starlight-tabs') {
+  if (isStarlightTabs(ctx, el)) {
     handleStarlightTabs(ctx, el);
     return;
   }
@@ -471,7 +574,7 @@ function handleBlock(ctx: Ctx, el: Element): void {
     return;
   }
   if (el.name === 'p' || el.name === 'dt' || el.name === 'dd' || el.name === 'figcaption' || el.name === 'summary' || el.name === 'caption' || el.name === 'address') {
-    if (hasBlockChild(ctx, el)) {
+    if (holdsBlock(ctx, el)) {
       walk(ctx, el);
       return;
     }
@@ -481,7 +584,7 @@ function handleBlock(ctx: Ctx, el: Element): void {
     return;
   }
   if (el.name === 'pre') {
-    const code = normalizeCode(ctx.profile === 'starlight' ? starlightCode(el) : visibleCode(el.children, ctx.profile));
+    const code = normalizeCode(ctx.profile === 'starlight' ? starlightCode(el) : visibleCode(el.children, ctx.profile, (t) => noteText(ctx, t, t.data)));
     // The shown text goes with a code block too (0.2.50, F29 of the outside review of 2026-12-05): a link around a <pre>
     // takes the block's text as its own, and that text showed a password after a tab whole.
     if (code.trim() !== '') pushBlock(ctx, { type: 'code', text: strictNormalize(code), ...shownField(code), code, links: [] }, el, el);
@@ -491,7 +594,7 @@ function handleBlock(ctx: Ctx, el: Element): void {
     handleTable(ctx, el);
     return;
   }
-  if (el.name === 'ul' || el.name === 'ol') {
+  if (LIST_TAGS.has(el.name)) {
     // A hidden item or list is skipped like any other hidden element (0.2.13; up to 0.2.12 it was read). The list is
     // read as a container (0.2.51, F30 of the outside review of 2026-12-05): up to 0.2.50 only li, ul and ol children
     // were read, so text, a paragraph, a heading or a div holding items directly inside a list vanished from the
@@ -514,7 +617,7 @@ function handleBlock(ctx: Ctx, el: Element): void {
  * An item inside another item, or a search that leaves the extraction root, has no such list and keeps its parent. */
 function ownList(ctx: Ctx, li: Element): Element | null {
   for (let p: ParentNode | null = li.parent; p instanceof Element; p = p.parent) {
-    if (p.name === 'ul' || p.name === 'ol') return p;
+    if (LIST_TAGS.has(p.name)) return p;
     if (p.name === 'li' || p === ctx.root) return null;
   }
   return null;
@@ -525,10 +628,10 @@ function ownList(ctx: Ctx, li: Element): Element | null {
 function listItemsOf(ctx: Ctx, list: Element): Element[] {
   const out: Element[] = [];
   const visit = (nodes: ChildNode[]): void => {
-    for (const c of withFoster(ctx, nodes)) {
-      if (!(c instanceof Element) || skippedHere(ctx, c)) continue;
+    for (const c of nodes) {
+      if (!(c instanceof Element) || isSkipped(c, ctx.root, ctx.profile)) continue;
       if (c.name === 'li') out.push(c);
-      else if (c.name !== 'ul' && c.name !== 'ol') visit(c.children);
+      else if (!LIST_TAGS.has(c.name)) visit(c.children);
     }
   };
   visit(list.children);
@@ -544,7 +647,7 @@ function listInfo(ctx: Ctx, li: Element): ListInfo {
   const ordered = parent?.name === 'ol';
   let lists = 0;
   for (let p: ParentNode | null = li.parent; p instanceof Element; p = p.parent) {
-    if (p.name === 'ul' || p.name === 'ol') lists++;
+    if (LIST_TAGS.has(p.name)) lists++;
     if (p === ctx.root) break;
   }
   const info: ListInfo = { ordered, depth: ctx.listBase + Math.max(0, lists - 1), checked: taskState(li, ctx.profile) };
@@ -602,7 +705,7 @@ function taskState(li: Element, profile: 'generic' | 'starlight' = 'generic'): b
     // same reason hiddenInPage below treats it like a hidden ancestor for the main extraction. taskState had
     // no matching check, so a checkbox sitting in a <template> answered for a later, real checkbox in the
     // same item (found by an outside review 2026-09-28).
-    if (!(node instanceof Element) || node.name === 'ul' || node.name === 'ol') continue;
+    if (!(node instanceof Element) || LIST_TAGS.has(node.name)) continue;
     // The checkbox itself is the one skipped tag whose state is wanted; a hidden one is still ignored.
     if (node.name === 'input' && !FOREIGN_NODES.has(node) && (node.attribs['type'] ?? '').toLowerCase() === 'checkbox') {
       // The checkbox's own role counts as well: a checkbox with an excluded role (navigation, dialog and the rest of
@@ -625,14 +728,14 @@ function handleListItem(ctx: Ctx, li: Element): void {
   const info = listInfo(ctx, li);
   let run = newRun();
   let ownFlushed = false;
-  for (const child of withFoster(ctx, li.children)) {
-    if (child instanceof Element && skippedHere(ctx, child)) continue;
+  for (const child of contents(ctx, li)) {
+    if (child instanceof Element && isSkipped(child, ctx.root, ctx.profile)) continue;
     const blockAnchor = child instanceof Element && isBlockAnchor(ctx, child) && !isParagraphOnlyAnchor(ctx, child);
     // An item with no text of its own that starts with a heading, code or a table carries its list context on that
     // first block, as the Markdown side does for the first child of an item (MP-06).
     let leading = false;
-    if (child instanceof Element && (isBlockEl(child) || blockAnchor || (ctx.profile === 'starlight' && child.name === 'starlight-tabs'))) {
-      if (!ownFlushed && child.name === 'p' && !hasBlockChild(ctx, child) && strictNormalize(run.text) === '') {
+    if (child instanceof Element && (isBlockEl(child) || blockAnchor || isStarlightTabs(ctx, child))) {
+      if (!ownFlushed && child.name === 'p' && !holdsBlock(ctx, child) && strictNormalize(run.text) === '') {
         for (const c of child.children) inlineText(ctx, c, run);
         if (run.firstNode === null) run.firstNode = child;
         continue;
@@ -699,7 +802,7 @@ function starlightLineText(children: ChildNode[], line: Element, diffMarkers: bo
       if (node instanceof Text) out += (node === target ? (inserted ? '+' : '-') : '') + node.data;
       else if (node instanceof Element && !isSkipped(node, node, 'starlight')) {
         if (node.name === 'br') out += '\n';
-        else collect(node.children);
+        else if (node.name !== 'iframe') collect(node.children);
       }
     }
   };
@@ -799,116 +902,11 @@ function hasSpan(el: Element): boolean {
   return spans('rowspan', true) || spans('colspan', false);
 }
 
-const ROW_GROUP_TAGS = new Set(['thead', 'tbody', 'tfoot']);
-// What each level of a table may hold without the content moving: the browser's table parsing keeps these where they
-// are and moves everything else in front of the table (foster parenting). A cell outside a row is moved as well here,
-// because a plain row reading has no row to put it in.
-const TABLE_CHILD_TAGS = new Set(['caption', 'colgroup', 'col', 'thead', 'tbody', 'tfoot', 'tr']);
-const GROUP_CHILD_TAGS = new Set(['thead', 'tbody', 'tfoot', 'tr']);
-const ROW_CHILD_TAGS = new Set(['td', 'th', 'tr']);
-// A column group holds its columns; anything else in it is moved in front of the table as well (0.2.52).
-const COLGROUP_CHILD_TAGS = new Set(['col']);
-// What each level below a table holds in place, by the level's name.
-const LEVEL_CHILD_TAGS = new Map<string, Set<string>>([['thead', GROUP_CHILD_TAGS], ['tbody', GROUP_CHILD_TAGS], ['tfoot', GROUP_CHILD_TAGS], ['tr', ROW_CHILD_TAGS], ['colgroup', COLGROUP_CHILD_TAGS]]);
-
-/** The content a browser renders in front of a table because it stands where the table model has no place for it:
- * non-whitespace text and elements directly inside the table, a row group or a row that are not part of the table
- * structure (0.2.51, F30 of the outside review of 2026-12-05). Elements isSkipped excludes are left out, as everywhere.
- * A row group or row the page hides is read through as well (0.2.52, T1 of Tek-958): what the browser moves out of it
- * is no longer inside it, so a hidden <tbody> or <tr> hid that content up to 0.2.51 while a browser shows it. A cell
- * under a hidden row group or row, or directly in a hidden table (`hidden`), stays in the table in a browser and is
- * hidden with it; elsewhere a cell outside a row is still read as moved content, as in 0.2.51. */
-function fosterContent(ctx: Ctx, table: Element, hidden = false): ChildNode[] {
-  return fosterOf(ctx, table.children, TABLE_CHILD_TAGS, hidden);
-}
-
-/** fosterContent of the children of a table, a row group or a row: `allowed` is what that level holds in place, and
- * `under` says the level is hidden, so a cell under it stays hidden with it. */
-function fosterOf(ctx: Ctx, nodes: ChildNode[], allowed: Set<string>, under: boolean): ChildNode[] {
-  const out: ChildNode[] = [];
-  const scan = (nodes: ChildNode[], allowed: Set<string>, under: boolean): void => {
-    for (const node of nodes) {
-      if (node instanceof Text) {
-        if (node.data.trim() !== '') out.push(node);
-        continue;
-      }
-      if (!(node instanceof Element)) continue;
-      if (!allowed.has(node.name)) {
-        if (under && (node.name === 'td' || node.name === 'th')) continue;
-        if (node.name === 'table' && isSkipped(node, ctx.root, ctx.profile)) {
-          if (!isHeldTable(ctx, node)) out.push(...hiddenTableFoster(ctx, node));
-        } else if (!isSkipped(node, ctx.root, ctx.profile)) out.push(node);
-      } else if (ROW_GROUP_TAGS.has(node.name)) scan(node.children, GROUP_CHILD_TAGS, under || isSkipped(node, ctx.root, ctx.profile));
-      else if (node.name === 'tr') scan(node.children, ROW_CHILD_TAGS, under || isSkipped(node, ctx.root, ctx.profile));
-      else if (node.name === 'colgroup') scan(node.children, COLGROUP_CHILD_TAGS, under || isSkipped(node, ctx.root, ctx.profile));
-    }
-  };
-  scan(nodes, allowed, under);
-  return out;
-}
-
-// The parts of a table's structure. A browser that meets one inside content it moved out of a table puts it back into
-// that table (the start tag clears the stack back to the table), so inside what a hidden table shows they stay hidden.
+// The parts of a table's structure.
 const TABLE_PART_TAGS = new Set(['caption', 'colgroup', 'col', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th']);
-const HELD_TABLE_MARK = 'data-markdown-parity-check-held';
-
-function isHeldTable(ctx: Ctx, el: Element): boolean {
-  return ctx.heldPrefixEnd > 0
-    && el.startIndex !== null
-    && el.startIndex < ctx.heldPrefixEnd
-    && el.attribs[HELD_TABLE_MARK] !== undefined;
-}
-
-/**
- * What a browser shows of a table the page hides: the content it moves out in front of the table (foster parenting),
- * which the table's own hidden or aria-hidden attribute or left-out role no longer covers (0.2.52, T1 of Tek-958). Up to
- * 0.2.51 a hidden table hid it, on the HTML side and in a raw HTML block of the Markdown, while a browser shows it.
- * The table parts inside that content are recorded in ctx.hiddenParts (a nested table keeps its own parts).
- */
-function hiddenTableFoster(ctx: Ctx, table: Element): ChildNode[] {
-  const known = ctx.fosterOfHidden.get(table);
-  if (known !== undefined) return known;
-  const foster = fosterContent(ctx, table, true);
-  ctx.fosterOfHidden.set(table, foster);
-  const stack: ChildNode[] = [...foster];
-  while (stack.length > 0) {
-    const node = stack.pop()!;
-    if (!(node instanceof Element) || node.name === 'table') continue;
-    // A tr, td or caption in math is an element of that namespace and no part of the table (0.2.55): what it holds is
-    // read as the content around it, which the browser shows.
-    if (TABLE_PART_TAGS.has(node.name) && !FOREIGN_NODES.has(node)) {
-      ctx.hiddenParts.add(node);
-      continue;
-    }
-    for (const c of node.children) stack.push(c);
-  }
-  return foster;
-}
-
-/** The nodes with every table the page hides replaced by what a browser shows of it (hiddenTableFoster); the same
- * array when there is none. */
-function withFoster(ctx: Ctx, nodes: ChildNode[]): ChildNode[] {
-  const hiddenTable = (n: ChildNode): n is Element => n instanceof Element && n.name === 'table' && isSkipped(n, ctx.root, ctx.profile) && !isHeldTable(ctx, n);
-  if (!nodes.some(hiddenTable)) return nodes;
-  const out: ChildNode[] = [];
-  const add = (n: ChildNode): void => {
-    if (hiddenTable(n)) for (const f of hiddenTableFoster(ctx, n)) add(f);
-    else out.push(n);
-  };
-  for (const n of nodes) add(n);
-  return out;
-}
-
-/** isSkipped, and a table part that stands inside content moved out of a hidden table (hiddenTableFoster). */
-function skippedHere(ctx: Ctx, el: Element): boolean {
-  return isSkipped(el, ctx.root, ctx.profile) || ctx.hiddenParts.has(el);
-}
 
 function handleTable(ctx: Ctx, table: Element): void {
-  // Content that does not belong to the table structure is read first, as blocks, because a browser shows it above the
-  // table (0.2.51, F30). Up to 0.2.50 it was not read at all.
-  const foster = fosterContent(ctx, table);
-  if (foster.length > 0) walkNodes(ctx, foster, table);
+  // What does not belong to the table structure is not here: the parser has moved it in front of the table (0.3.0).
   // The caption is content: a paragraph before the table, the way a Markdown table's title has to be written. Up to
   // 0.2.12 it was dropped with its text, numbers and links (found by an outside review 2026-09-26).
   for (const child of table.children) {
@@ -925,10 +923,7 @@ function handleTable(ctx: Ctx, table: Element): void {
     }
     return true;
   };
-  // A row inside a foster-parented element was read with that element above and is not a row of this table.
-  const fosterSet = new Set<ChildNode>(foster);
-  const underFoster = (tr: Element): boolean => ancestor(tr, (p) => fosterSet.has(p)) !== null;
-  const rows = selectAll('tr', table).filter((tr) => !FOREIGN_NODES.has(tr) && closestTable(tr) === table && shown(tr) && !underFoster(tr));
+  const rows = selectAll('tr', table).filter((tr) => !FOREIGN_NODES.has(tr) && closestTable(tr) === table && shown(tr));
   // A rowspan or colspan moves a cell's value into a column a plain row/column reading does not predict, so the
   // table body is not compared, the way a footnote's content is not: the block is still pushed, so it keeps
   // aligning with its Markdown counterpart instead of showing up as a missing and an added block, but compare.ts
@@ -953,7 +948,7 @@ function handleTable(ctx: Ctx, table: Element): void {
         const shownCell = shownNormalize(run.text);
         if (shownCell !== undefined) anyShown = true;
         rowShown.push(shownCell ?? row[row.length - 1]!);
-        links.push(...run.links);
+        for (const l of run.links) links.push(l);
       }
     }
     if (row.length > 0) {
@@ -1003,6 +998,49 @@ function selectorValue(selector: string): string {
   return maskEnteredValue(selector, 'selector');
 }
 
+/** The elements whose content the parser reads as text up to their own end tag. */
+const RAW_TEXT_TAGS = new Set(['script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes', 'noscript']);
+
+/** Reports a </script> or the like that the Markdown writes in a code span or as escaped text inside an open <script>
+ * (0.2.51, F6). HTML reads it as text, so the element goes on and hides what follows, while a Markdown reader that removes
+ * such tags, as GitHub does, shows it. */
+function reportShownEndTags(doc: Document, rendered: Rendered, issues: ExtractionIssue[]): void {
+  const stack: ChildNode[] = [...doc.children];
+  while (stack.length > 0) {
+    const el = stack.pop()!;
+    if (!(el instanceof Element)) continue;
+    for (const c of el.children) stack.push(c);
+    if (!RAW_TEXT_TAGS.has(el.name) || FOREIGN_NODES.has(el)) continue;
+    const text = el.children[0];
+    if (!(text instanceof Text) || text.startIndex === null) continue;
+    const written = rendered.html.slice(text.startIndex, (text.endIndex ?? text.startIndex) + 1);
+    const at = text.startIndex + written.toLowerCase().indexOf(`&lt;/${el.name}`);
+    if (at < text.startIndex || rendered.raws.some((r) => at >= r.start && at < r.end)) continue;
+    const line = rendered.stretches[lastAtOrBefore(rendered.stretches, at, (s) => s.start)]?.line;
+    issues.push({ code: 'MARKDOWN_INLINE_HTML_UNSUPPORTED', severity: 'warning', message: `A </${el.name}> in a code span or in escaped text does not end the left-out inline <${el.name}>, because HTML reads it as text. The text after it was left out until a </${el.name}> that HTML reads ends the element, as in a browser.`, line, excerpt: excerpt(text.data) });
+  }
+}
+
+/** Finds the footnotes of rendered Markdown that stand in no left-out element. The comment of one inside an element that
+ * the parser reads as raw text, such as an xmp, is no comment of the tree, and that footnote counts as shown. */
+function findShownFootnotes(root: Element, rendered: Rendered): void {
+  for (const at of rendered.footnotes.keys()) rendered.shownFootnotes.add(at);
+  const stack: Array<[ChildNode, boolean]> = root.children.map((c) => [c, false]);
+  while (stack.length > 0) {
+    const [node, hidden] = stack.pop()!;
+    if (node instanceof Comment && node.startIndex !== null && hidden) rendered.shownFootnotes.delete(node.startIndex);
+    if (!(node instanceof Element)) continue;
+    const skipped = hidden || isSkipped(node, root);
+    for (const c of node.children) stack.push([c, skipped]);
+  }
+}
+
+/** The body of a document, or null for a page of frames. */
+function bodyOf(doc: Document): Element | null {
+  const named = (nodes: ChildNode[], name: string): Element | undefined => nodes.find((n): n is Element => n instanceof Element && n.name === name);
+  return named(named(doc.children, 'html')?.children ?? [], 'body') ?? null;
+}
+
 function pickRoot(doc: Document, selector: string | undefined, notes: string[], issues: ExtractionIssue[]): { root: Element; strategy: string; confidence: 'high' | 'low' } {
   if (selector) {
     let matches: Element[];
@@ -1029,7 +1067,8 @@ function pickRoot(doc: Document, selector: string | undefined, notes: string[], 
   // that do not sit inside one another are separate content, and only the first is compared, so that is a warning;
   // one nested inside another (an <article> inside an <article>) is part of it (found by an outside review 2026-09-26).
   for (const tag of ['main', 'article', '[role=main]']) {
-    const matches = (selectAll(tag, doc.children) as AnyNode[]).filter((n): n is Element => n instanceof Element);
+    // A main or an article in svg or math is an element of that namespace and no main content (0.3.0).
+    const matches = (selectAll(tag, doc.children) as AnyNode[]).filter((n): n is Element => n instanceof Element && !FOREIGN_NODES.has(n));
     const shown = matches.filter((el) => !hiddenInPage(el));
     // A candidate inside excluded content, such as an <article> inside a <nav>, is left out the same way: up to
     // 0.2.21 it became the root and the real body was never compared (0.2.22, found by an outside review 2026-10-02).
@@ -1052,13 +1091,18 @@ function pickRoot(doc: Document, selector: string | undefined, notes: string[], 
       return { root: outer[0] as Element, strategy: tag, confidence: 'high' };
     }
   }
-  const body = selectOne('body', doc.children) as AnyNode | null;
-  if (body instanceof Element) {
+  // The parser adds a body where the source writes none. Such a body has no place in the source and is not used: a file
+  // with no <body> tag and no candidate is not a page this tool can tell the content of.
+  const body = bodyOf(doc);
+  if (body !== null && body.startIndex !== null) {
     notes.push('No eligible visible main-content element was found. The extraction fell back to <body> with lower confidence.');
     return { root: body, strategy: 'body-fallback', confidence: 'low' };
   }
   throw new HtmlExtractError('Document has no <body> element.');
 }
+
+/** The parser opened formatting elements again more often than the limit allows (ParseReopenStop). */
+export class HtmlReopenError extends HtmlExtractError {}
 
 /** The nesting limit was exceeded. A subclass so a caller that otherwise tolerates a parse failure (raw HTML
  * inside Markdown) can tell a limit from any other failure and let the limit through. */
@@ -1069,91 +1113,52 @@ export class HtmlDepthError extends HtmlExtractError {
   }
 }
 
-/** How far past the nesting limit the tree may grow before the parse stops (ParseDepthStop). */
-const DEPTH_STOP_MARGIN = 4096;
-
-// Containers whose content never becomes an element of the document (inert or raw text); a <base> inside one is no base.
-const INERT_BASE_ANCESTORS = new Set(['template', 'noscript', 'iframe', 'script', 'style', 'textarea', 'xmp', 'noembed', 'noframes', 'plaintext']);
-// Elements whose children the HTML parser reads as HTML again inside svg or math (HTML integration points), so a <base>
-// below one of them is a real HTML base element (0.2.51, F25). annotation-xml counts only with the encodings below.
-const SVG_INTEGRATION = new Set(['foreignobject', 'desc', 'title']);
-const MATH_INTEGRATION = new Set(['mi', 'mo', 'mn', 'ms', 'mtext']);
-
-/** Whether a <base> element is one the browser ignores: it sits in an inert or raw-text container, in an HTML title
- * (raw text, so no element forms there), or in an svg or math element with no HTML integration point between them
- * (0.2.51, F25 of the outside review of 2026-12-05). */
-function baseIsInert(base: Element): boolean {
-  let integration = false;
-  for (let p: ParentNode | null = base.parent; p instanceof Element; p = p.parent) {
-    const name = p.name.toLowerCase();
-    if (INERT_BASE_ANCESTORS.has(name) && !FOREIGN_NODES.has(p)) return true;
-    if (name === 'svg' || name === 'math') {
-      if (!integration) return true;
-      integration = false;
-      continue;
-    }
-    if (name === 'title') {
-      // An svg title is an integration point; an HTML title is raw text.
-      if (ancestor(p, (a) => a.name.toLowerCase() === 'svg') === null) return true;
-      integration = true;
-    } else if (SVG_INTEGRATION.has(name) || MATH_INTEGRATION.has(name)) {
-      integration = true;
-    } else if (name === 'annotation-xml') {
-      const encoding = (p.attribs['encoding'] ?? '').toLowerCase();
-      if (encoding === 'text/html' || encoding === 'application/xhtml+xml') integration = true;
-    }
-  }
-  return false;
-}
+/** The scheme of a base address that a browser does not use. */
+const UNUSED_BASE = /^(?:data|javascript):/i;
 
 export function extractHtml(source: string, options: HtmlExtractOptions = {}): Extraction {
   const profile = options.profile ?? 'generic';
   if (profile !== 'generic' && profile !== 'starlight') throw new HtmlExtractError('Unknown HTML profile.');
   const maxDepth = options.maxDepth ?? MAX_NESTING_DEPTH;
-  // A page is read with its doctype deciding quirks mode; the parser stops reopening and moving elements past the limit,
-  // which the depth check below rejects anyway.
-  // A tree that stays deeper than the limit by DEPTH_STOP_MARGIN stops the parse there (0.2.54), so a page nested a
-  // hundred thousand levels, also through formatting elements with blocks in them, is rejected once the parse reaches
-  // that depth; one nested less deep is read whole and reported exactly.
+  const rendered = options.rendered ?? null;
+  // The parse itself stops at a tree far past the limit (tree.ts), so a page nested a hundred thousand levels is rejected
+  // once the parse reaches that depth; one nested less deep is read whole and reported exactly.
   let doc: Document;
   try {
-    // A stray </body> or </html> needs no pre-pass: the parser ignores it as a browser does in body mode (EndTagParser),
-    // wherever it stands. Up to 0.2.61 a regex blanked each of them to the next ">" in the raw text first, which cut a
-    // comment or an attribute value that held "</body" and swallowed what followed (0.2.62). The synthetic wrapper's own
-    // closing tag is still blanked, as it was: its spaces are a text node that makes the parser reopen a formatting
-    // element left open, and dropping them would change what a raw block that ends inside "<a>" reads as, which this
-    // fix does not set out to do.
-    const wrapperEnd = '</body>';
-    const parsedSource = options.fragment === true && source.endsWith(wrapperEnd) ? source.slice(0, -wrapperEnd.length) + ' '.repeat(wrapperEnd.length) : source;
-    doc = parseHtmlDocument(parsedSource, { withStartIndices: true, withEndIndices: true, decodeEntities: true }, options.fragment !== true, maxDepth + 8, options.fragment !== true || options.dropStrayParts === true, maxDepth + DEPTH_STOP_MARGIN, maxDepth);
+    doc = parseHtmlDocument(source, maxDepth);
   } catch (err) {
     if (err instanceof ParseDepthStop) throw new HtmlDepthError(err.depth, maxDepth, true);
+    if (err instanceof ParseReopenStop) throw new HtmlReopenError(err.message);
     throw err;
   }
+  // The body tag of rendered Markdown is none of the document's own, so it is no level of nesting either.
+  const renderedBody = rendered === null ? null : bodyOf(doc);
+  if (renderedBody !== null) renderedBody.startIndex = null;
   // Before any selector runs: the selector engine and the extraction below both recurse over the tree.
-  const depth = nestingDepth(doc);
+  const depth = nestingDepth(doc, rendered?.uncounted);
   if (depth > maxDepth) throw new HtmlDepthError(depth, maxDepth);
   const notes: string[] = [];
   const issues: ExtractionIssue[] = [];
-  // Only a <base> the browser acts on sets the base (0.2.51, F25 of the outside review of 2026-12-05): one inside a
-  // foreign namespace (svg, math) is no HTML base element unless an HTML integration point (foreignObject, mi and the
-  // like) lies between them, and one inside an inert or raw-text container never takes
-  // part in the document. Up to 0.2.50 the first <base href> of any kind did, so a page could point its relative links
-  // at another origin for this check only.
-  const baseEl = (selectAll('base[href]', doc.children) as AnyNode[]).find((n): n is Element => n instanceof Element && !baseIsInert(n)) ?? null;
+  // Only the <base> the browser acts on sets the base: the first one with an href that is an HTML element of the document.
+  // One in svg or math belongs to that namespace, and one in a template is not part of the document (0.3.0).
+  const baseEl = (selectAll('base[href]', doc.children) as AnyNode[]).find((n): n is Element => n instanceof Element && !FOREIGN_NODES.has(n)
+    && ancestor(n, (p) => p.name === 'template' && !FOREIGN_NODES.has(p)) === null) ?? null;
   let base: string | null = options.baseUrl ?? null;
   // The page declares a base that the caller did not give (0.2.47): the Markdown side cannot know it.
   let declaredBase = false;
   if (baseEl instanceof Element && baseEl.attribs['href']) {
     const resolved = resolveHref(baseEl.attribs['href'], base);
-    if (resolved) {
+    // A browser passes over a base whose scheme is data or javascript and uses the address of the page (0.3.0).
+    if (resolved && !UNUSED_BASE.test(resolved)) {
       declaredBase = base === null;
       base = resolved;
     }
   }
-  const { root, strategy, confidence } = pickRoot(doc, options.selector, notes, issues);
-  // The synthetic body is a plain container from here on: a header or footer under it is not page chrome (isSkipped).
-  if (options.fragment && root.name === 'body') root.name = 'div';
+  if (rendered !== null) reportShownEndTags(doc, rendered, issues);
+  const { root, strategy, confidence } = renderedBody === null ? pickRoot(doc, options.selector, notes, issues) : { root: renderedBody, strategy: 'markdown', confidence: 'high' as const };
+  // The body of rendered Markdown is a plain container: a header or footer under it is not page chrome (isSkipped).
+  if (renderedBody !== null) renderedBody.name = 'div';
+  if (rendered !== null && rendered.footnotes.size > 0) findShownFootnotes(root, rendered);
   const lineStarts = [0];
   // A line break is LF, CRLF or a lone CR, as the Markdown parser counts them: the CR of a CRLF pair is not a second one.
   for (let i = 0; i < source.length; i++) {
@@ -1161,13 +1166,14 @@ export function extractHtml(source: string, options: HtmlExtractOptions = {}): E
     if (c === 10 || (c === 13 && source.charCodeAt(i + 1) !== 10)) lineStarts.push(i + 1);
   }
   if (profile === 'starlight') notes.push('Starlight profile: all associated tab panels are compared, including inactive panels. Expressive Code line boundaries and aside titles are retained.');
-  const ctx: Ctx = { profile, base, source, lineStarts, blocks: [], notes, root, listBase: 0, ordinals: new Map(), segments: new Map(), paths: new Map(), fosterOfHidden: new Map(), hiddenParts: new Set(), issues, heldPrefixEnd: options.fragment ? (options.heldPrefixEnd ?? 0) : 0 };
+  const ctx: Ctx = { profile, base, source, lineStarts, blocks: [], notes, root, listBase: 0, ordinals: new Map(), segments: new Map(), paths: new Map(), issues, rendered, resolved: new Map(), holds: new Map(), linkChars: 0 };
   // A selector that picks a heading, list item, table or pre keeps that block type, so the root goes
   // through handleBlock. Every other root is read as a container, a list included. Since 0.2.51 (F30 of the outside
   // review of 2026-12-05) handleBlock's list branch is the container walk as well, so a root list and a nested list
   // lose nothing either way.
-  if (HEADING_RE.test(root.name) || root.name === 'li' || root.name === 'table' || root.name === 'pre' || (profile === 'starlight' && root.name === 'starlight-tabs')) handleBlock(ctx, root);
-  else walk(ctx, root);
+  if (rendered === null && (HEADING_RE.test(root.name) || root.name === 'li' || root.name === 'table' || root.name === 'pre' || (profile === 'starlight' && root.name === 'starlight-tabs'))) handleBlock(ctx, root);
+  // A body or html tag in raw HTML gives its attributes to the page, so a hidden one hides the whole document (0.3.0).
+  else if (renderedBody === null || !hiddenInPage(renderedBody)) walk(ctx, root);
   // A relative link that only the page's own <base href> resolved is marked, because the comparison cannot tell where
   // the same text points on the other side (compare.ts, 0.2.47).
   if (declaredBase) {

@@ -54,7 +54,6 @@ describe('a formatting element that stays open through every paragraph (0.2.55)'
     ['b in li', (i: number) => `<li><b i=${i}>t`],
     ['b in p, mixed formatting tags', (i: number) => `<p><${['b', 'i', 'u', 's', 'em'][i % 5]} k=${i}>t`],
     ['b in p, a span and the text after it', (i: number) => `<p><b i=${i}>t<span>s</span>`],
-    ['b in p, a div between', (i: number) => `<p><b i=${i}>t<div>d</div>`],
   ] as [string, (i: number) => string][]) {
     it(`stops ${name} at 47 000 repetitions with the depth error as a lower bound, in bounded time`, () => {
       const t = performance.now();
@@ -69,6 +68,14 @@ describe('a formatting element that stays open through every paragraph (0.2.55)'
     assert.ok(ms < 10000, `took ${Math.round(ms)} ms`);
     });
   }
+
+  // Since 0.3.0 the elements that the parser opens again have a limit of their own, of 100 000 or the length of the page.
+  it('stops b in p, a div between at 47 000 repetitions, in bounded time', () => {
+    const t = performance.now();
+    assert.throws(() => depthError(rep(47000, (i) => `<p><b i=${i}>t<div>d</div>`)), /opens them again more than \d+ times/);
+    const ms = performance.now() - t;
+    assert.ok(ms < 10000, `took ${Math.round(ms)} ms`);
+  });
 
   it('stops the p shape at a custom limit of 64', () => {
     const err = depthError(rep(3000, (i) => `<p><b i=${i}>t`), 64);
@@ -98,9 +105,10 @@ describe('a formatting element that stays open through every paragraph (0.2.55)'
     assert.ok(text.includes('ZQC0') && text.includes('ZQC299'));
   });
 
-  it('reads 1 000 repetitions at the default limit without a depth error (control)', () => {
-    // 1 004 levels in the browser, under the limit of 1 024, so no depth error.
-    assert.equal(depthError(rep(1000, (i) => `<p><b i=${i}>t`)), null);
+  it('reads 400 repetitions at the default limit, and stops 1 000 at the limit on elements opened again', () => {
+    // 400 repetitions open about 80 000 elements again and 1 000 about 500 000.
+    assert.equal(depthError(rep(400, (i) => `<p><b i=${i}>t`)), null);
+    assert.throws(() => depthError(rep(1000, (i) => `<p><b i=${i}>t`)), /opens them again more than 100000 times/);
   });
 
   it('reads a paragraph per b that is closed again in place (control)', () => {

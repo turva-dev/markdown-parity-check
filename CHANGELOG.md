@@ -2,6 +2,44 @@
 
 Each section is the change list of one release. The release workflow uses the section of the released version as the GitHub release notes and stops the release when that section is missing.
 
+## 0.3.0 (2026-12-27)
+
+The page and its Markdown are now read by one HTML parser that follows the HTML standard. This can change a result. Some pairs that passed with 0.2.77 fail, because the new parser finds a difference that a browser shows and the old one missed, and some pairs that failed now pass. No finding code is new, and the command line options and the report format stay the same. `MARKDOWN_RAW_HTML_SKIPPED` is no longer given, because every raw HTML block is compared.
+
+The fixes answer an outside security audit of 0.2.77 from December 2026. It found inputs for which the tool reported a match although a browser shows different text on the two sides. Most of these came from the tool's own rules for closing tags and for content that a table moves out.
+
+The parsers:
+
+- The HTML parser is parse5 8.1.1 in place of `htmlparser2`. The tool changes its rules where Chromium, Firefox and WebKit read a page differently today: for the content of a `select`, for a doctype with an empty system identifier and for a `<![CDATA[` section in an element such as `mtext`.
+- The Markdown is written as HTML and parsed as one document. Before, the raw HTML of a table cell was read apart from the rest, so an element that it left open or closed could be read in another way than in a browser. `MARKDOWN_INLINE_HTML_UNSUPPORTED` is now given only for an end tag in a code span or in escaped text, which HTML reads as text.
+- In a test of 10 000 random HTML documents, Chromium 159 and WebKit 27.2 each built another tree than the tool for one document. That difference was inside a `template`, which the tool leaves out. Firefox 159 built another tree for 11 of them. The test also had 10 000 random Markdown documents with numbered marker words. The tool compared the same words that the trees of Chromium and WebKit hold outside the left-out elements every time, and Firefox differed for 10.
+- A `<body hidden>` or `<html hidden>` tag in the raw HTML of the Markdown hides the whole document, as in a browser.
+
+What is compared:
+
+- A `--selector` value is matched against the tree that a browser builds. A table without a `tbody` tag gets one, so `table > tr` no longer matches there and `table > tbody` does. `body` also matches in a page without a `body` tag.
+- Blocks inside an inline element, such as a list in a `<span>`, in a custom element or after a `<b>` that was left open, are compared as blocks on both sides. Before, the page side read all of them as one paragraph. A `menu` or a `dir` is read as the bulleted list that a browser shows.
+- `title`, `noembed` and `noframes` in the content are left out, because no browser shows them.
+- A `main` or an `article` that is an element of `math` is no longer taken as the content of the page.
+- A `<base>` with a `data:` or `javascript:` address does not set the base of relative links.
+- `LIST_KIND_CHANGED` is also given when a list item that starts with a heading, a code block or a table is in a numbered list on one side and in no list on the other. `LIST_TASK_CHANGED` is also given when only one side of such an item has a checkbox. Both are warnings.
+- The `starlight` profile compares every panel of tabs that stand in a `dd`, a `figcaption`, a `summary` or an `address`. Tabs in a table cell or a heading stop the run with an error.
+
+Limits:
+
+- Three kinds of input now stop with exit code 2, because they could use up the memory of the process or take minutes: a document that opens formatting elements again more than 100 000 times and more often than once for each of its characters, or more than 1 000 000 times, Markdown with more than 300 000 inline marks and Markdown tables whose short rows leave out more than 1 000 000 cells. The README describes each limit.
+- The limit on the total length of link targets is checked while the links are read. Before, it was checked after the last one. A target counts with the longer of its written and its resolved form.
+- The limit of 2 097 152 characters on raw HTML that is open across Markdown blocks is gone, and so is the separate reading of a paragraph with 1 040 or more open elements. Neither is needed when the document is parsed once. A paragraph now stops at the nesting limit of 1024 levels, also when the elements it leaves open are hidden.
+- An element name of more than 64 characters is cut in the path of a finding.
+
+The library:
+
+- `run` throws a `RunError` for a `frontMatter` value other than `keep` or `strip`. Before, it removed the front matter for any other value, and the warning about a block that looks like YAML then said that the block was compared as written.
+
+The tests:
+
+- `test/review-1227.test.ts` and `test/render.test.ts` are new. The second one compares the HTML that the tool writes from Markdown with the output of micromark. Tests of the old parser's internals are removed.
+
 ## 0.2.77 (2026-12-26)
 
 In the query of an address, a password is now masked behind a user name that ends in any character outside ASCII. It was already masked behind a user name of ASCII letters. In both cases a path, a query value or a fragment value must follow the host name. Only what is shown changes: no finding code, severity, direction, count, pass or fail result or exit code differs from 0.2.76.

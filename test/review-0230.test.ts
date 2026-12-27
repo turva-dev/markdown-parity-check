@@ -79,10 +79,10 @@ describe('block anchor: shapes', () => {
     assert.deepEqual(r.findings.map((f) => f.code), []);
     assert.equal(r.h.blocks.length, 2);
   });
-  it('an anchor without href stays as it is: inline text, no link recorded', () => {
+  it('an anchor without href records no link, and the heading in it is a heading since 0.3.0', () => {
     const { h } = run('<main><h1>Top</h1><a><h2>Card title</h2></a></main>', `# Top\n\nCard title\n`);
     assert.equal(h.blocks.length, 2);
-    assert.equal(h.blocks[1]?.type, 'paragraph');
+    assert.equal(h.blocks[1]?.type, 'heading');
     assert.deepEqual(h.blocks[1]?.links, []);
   });
   it('an anchor whose block children are all hidden stays inline text', () => {

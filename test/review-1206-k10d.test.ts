@@ -46,9 +46,11 @@ describe('F11 after the fuzz: an end tag the browser ignores keeps the wrappers 
   it('a closing tag that closed the list item leaves a wrapper opened after it open', () => {
     flagged('# T\n\n<div hidden>\n\n- </div>\n\n  <details hidden>\n\nZQK tail\n', '<h1>T</h1><p>ZQK tail</p>');
   });
-  it('a hidden ul in a list item hides the next item, and the end of the list closes it', () => {
+  it('a hidden ul in a list item hides the next item, and the end of the list closes it but not the item', () => {
     flagged('# T\n\n- <ul hidden>\n- ZQK item\n', '<h1>T</h1><ul><li>ZQK item</li></ul>');
-    passes('# T\n\n- <ul hidden>\n  x\n\nZQK tail\n', '<h1>T</h1><p>ZQK tail</p>');
+    // The </ul> of the Markdown list closes the raw one, so the tail stands in the item (0.3.0).
+    flagged('# T\n\n- <ul hidden>\n  x\n\nZQK tail\n', '<h1>T</h1><p>ZQK tail</p>');
+    passes('# T\n\n- <ul hidden>\n  x\n\nZQK tail\n', '<h1>T</h1><ul><li><ul hidden><li>x</li></ul><p>ZQK tail</p></li></ul>');
   });
   it('a raw </ul> in an item ends the list, and a wrapper opened after it stays open', () => {
     flagged('# T\n\n- </ul>\n\n  <div hidden>\n\nZQK tail\n', '<h1>T</h1><p>ZQK tail</p>');

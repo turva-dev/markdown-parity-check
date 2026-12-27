@@ -1,8 +1,8 @@
 // The comparison core: aligns blocks and turns the alignment into findings. Pure and network-free.
 
 import { align, resolveLimits, AlignmentLimitError, UNCERTAIN_THRESHOLD, type AlignmentLimits, type Pair } from './align.js';
-import type { Block, Extraction, Finding, FindingSide, Link } from './model.js';
-import { codeWhitespaceKey, excerpt, hrefDifference, looseNormalize, maskBareTarget, maskBareUserinfo, maskHref, movedUserinfoMask, redactText, relativeHrefExcludes, relativeHrefRelation, textKey, trimHref, visibleNumbers } from './normalize.js';
+import type { Block, Extraction, Finding, FindingSide, Link, ListInfo } from './model.js';
+import { codeWhitespaceKey, excerpt, hrefDifference, HrefForms, looseNormalize, maskBareTarget, maskBareUserinfo, maskHref, movedUserinfoMask, redactText, relativeHrefExcludes, relativeHrefRelation, textKey, trimHref, visibleNumbers } from './normalize.js';
 
 export interface Coverage {
   htmlBlocks: number;
@@ -124,12 +124,13 @@ export function pairLinks(hLinks: Link[], mLinks: Link[], maxWork = Number.POSIT
   const hByText = byText(hLinks);
   const mByText = byText(mLinks);
   let work = 0;
+  const forms = new HrefForms();
   const same = (hi: number, mi: number): boolean => {
     work++;
     if (work > maxWork) {
       throw new AlignmentLimitError(`Comparison limit exceeded: pairing links by shared text needs more than ${maxWork} comparisons among ${hLinks.length} HTML and ${mLinks.length} Markdown links. Narrow the HTML content with --selector or compare a smaller page.`);
     }
-    return sameTarget(hLinks[hi]!, mLinks[mi]!);
+    return sameTarget(hLinks[hi]!, mLinks[mi]!, forms);
   };
   /** For each index of `small`, in order, the index in `big` of the first later link with the same target; null when one has none. */
   const inOrder = (small: number[], big: number[], match: (s: number, b: number) => boolean): number[] | null => {
@@ -200,7 +201,7 @@ export function pairLinks(hLinks: Link[], mLinks: Link[], maxWork = Number.POSIT
         if (work > maxWork) {
           throw new AlignmentLimitError(`Comparison limit exceeded: pairing punctuation-only link labels by target needs more than ${maxWork} comparisons among ${hLinks.length} HTML and ${mLinks.length} Markdown links. Narrow the HTML content with --selector or compare a smaller page.`);
         }
-        if (!used[i] && sameTarget(hLinks[hi]!, mLinks[i]!)) {
+        if (!used[i] && sameTarget(hLinks[hi]!, mLinks[i]!, forms)) {
           found = i;
           break;
         }
@@ -296,9 +297,9 @@ function declaredBaseExcludes(a: Link, b: Link): boolean {
   return a.resolved !== null && b.resolved === null && relativeHrefExcludes(b.rawHref, a.resolved, a.viaDeclaredBase === true);
 }
 
-function sameTarget(a: Link, b: Link): boolean {
+function sameTarget(a: Link, b: Link, forms?: HrefForms): boolean {
   if (a.resolved !== null && b.resolved !== null) return a.resolved === b.resolved;
-  if (a.resolved === null && b.resolved === null) return relativeHrefRelation(a.rawHref, b.rawHref) === 'same';
+  if (a.resolved === null && b.resolved === null) return relativeHrefRelation(a.rawHref, b.rawHref, forms) === 'same';
   // The HTML resolved a relative target against its own <base href> and the other side has no base: the same written
   // target does not show that the two point to the same place (0.2.47).
   if (a.viaDeclaredBase === true || b.viaDeclaredBase === true) return false;
@@ -312,8 +313,23 @@ function sameTarget(a: Link, b: Link): boolean {
 function compareListItems(out: Finding[], h: Block, m: Block): void {
   const a = h.list;
   const b = m.list;
-  if (!a || !b) return;
   const kind = (o: boolean) => (o ? 'numbered' : 'bulleted');
+  if (!a || !b) {
+    // An item that starts with a heading, code or a table is that block with the place in the list on it. When only one
+    // side has the block in a list, the reader of the other side misses its number or its checkbox (0.3.0; up to 0.2.77 it
+    // passed). A bullet alone carries nothing the reader misses. A pair of two types is STRUCTURE_CHANGED already.
+    const one = a ?? b;
+    if (!one || h.type !== m.type) return;
+    const where = (own: ListInfo | undefined) => (own ? 'in a numbered list' : 'in no list');
+    if (one.ordered) {
+      out.push({ code: 'LIST_KIND_CHANGED', severity: 'warning', direction: 'both', message: `The ${label(h)} is ${where(a)} in the HTML and ${where(b)} in the Markdown.`, html: side(h), markdown: side(m), before: a ? kind(true) : 'no list', after: b ? kind(true) : 'no list' });
+    }
+    if (one.checked !== null) {
+      const state = (own: ListInfo | undefined) => (own ? (own.checked ? 'checked' : 'unchecked') : 'no checkbox');
+      out.push({ code: 'LIST_TASK_CHANGED', severity: 'warning', direction: 'both', message: `Task state differs: ${state(a)} in the HTML, ${state(b)} in the Markdown.`, html: side(h), markdown: side(m), before: state(a), after: state(b) });
+    }
+    return;
+  }
   if (a.ordered !== b.ordered) {
     out.push({ code: 'LIST_KIND_CHANGED', severity: 'warning', direction: 'both', message: `The list item is in a ${kind(a.ordered)} list in the HTML and a ${kind(b.ordered)} list in the Markdown.`, html: side(h), markdown: side(m), before: kind(a.ordered), after: kind(b.ordered) });
   } else if (a.ordinal !== undefined && b.ordinal !== undefined && a.ordinal !== b.ordinal) {

@@ -16,12 +16,13 @@
 // Every expectation below was read from a real browser's tree builder (DOMParser in the desktop app's built-in browser,
 // 2026-12-06), with the Markdown rendered by micromark with GFM and raw HTML and the tool's skip list counted as not
 // shown, not from the tool's own output. A test whose name ends in "(control)" is a shape 0.2.53 already read right; it
-// passes on both builds. These tests also read EndTagParser's use of htmlparser2's private members (endtag.ts).
+// passes on both builds. Since 0.3.0 parse5 builds the tree (tree.ts), with the
+// html, head and tbody elements a browser adds.
 
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { Element, Text, type ParentNode } from 'domhandler';
-import { parseHtmlDocument } from '../src/endtag.js';
+import { parseHtmlDocument } from '../src/tree.js';
 import { run, RunError, type RunOptions, type SourceInput } from '../src/run.js';
 
 const opts: RunOptions = { strict: true, mode: 'offline' };
@@ -112,8 +113,8 @@ describe('Markdown side: the browser rules of 0.2.54', () => {
 
 describe('the parser itself', () => {
   /** The names from the element holding `text` up to the document, innermost first. */
-  const path = (html: string, text: string, page = true): string[] => {
-    const doc = parseHtmlDocument(html, {}, page);
+  const path = (html: string, text: string): string[] => {
+    const doc = parseHtmlDocument(html);
     const find = (n: ParentNode): string[] | null => {
       for (const c of n.children) {
         if (c instanceof Text && c.data.includes(text)) return [];
@@ -126,19 +127,18 @@ describe('the parser itself', () => {
     };
     return find(doc) ?? [];
   };
-  // htmlparser2 adds no html, head or tbody element of its own, so the paths stop at the body and a row is in the table.
   it('opens a formatting element again inside the block that ended its paragraph', () => {
-    assert.deepEqual(path('<!doctype html><body><p>a<b>b<div>c', 'c'), ['b', 'div', 'body']);
+    assert.deepEqual(path('<!doctype html><body><p>a<b>b<div>c', 'c'), ['b', 'div', 'body', 'html']);
   });
   it('moves the special element out of a formatting element at its end tag', () => {
-    assert.deepEqual(path('<!doctype html><body><b>a<div>b</b>c', 'c'), ['div', 'body']);
+    assert.deepEqual(path('<!doctype html><body><b>a<div>b</b>c', 'c'), ['div', 'body', 'html']);
   });
   it('keeps what a form holds inside it after the form end tag', () => {
-    assert.deepEqual(path('<!doctype html><body><form><div>a</form>c', 'c'), ['div', 'form', 'body']);
+    assert.deepEqual(path('<!doctype html><body><form><div>a</form>c', 'c'), ['div', 'form', 'body', 'html']);
   });
   it('keeps a paragraph open at a table start tag in quirks mode only', () => {
-    assert.deepEqual(path('<body><p>a<table><tr><td>c', 'c'), ['td', 'tr', 'table', 'p', 'body']);
-    assert.deepEqual(path('<!doctype html><body><p>a<table><tr><td>c', 'c'), ['td', 'tr', 'table', 'body']);
+    assert.deepEqual(path('<body><p>a<table><tr><td>c', 'c'), ['td', 'tr', 'tbody', 'table', 'p', 'body', 'html']);
+    assert.deepEqual(path('<!doctype html><body><p>a<table><tr><td>c', 'c'), ['td', 'tr', 'tbody', 'table', 'body', 'html']);
   });
   it('picks quirks mode for the doctypes a browser reads in quirks mode', () => {
     // Expected modes read with DOMParser (document.compatMode) in the built-in browser of the Claude desktop app.
@@ -166,20 +166,19 @@ describe('the parser itself', () => {
       ['<!DOCTYPE html SYSTEM "x" junk>', false],
     ];
     for (const [doctype, quirks] of doctypes) {
-      const expected = quirks ? ['td', 'tr', 'table', 'p', 'body'] : ['td', 'tr', 'table', 'body'];
+      const expected = quirks ? ['td', 'tr', 'tbody', 'table', 'p', 'body', 'html'] : ['td', 'tr', 'tbody', 'table', 'body', 'html'];
       assert.deepEqual(path(`${doctype}<body><p>a<table><tr><td>c`, 'c'), expected, doctype);
     }
   });
   it('opens again at most three equal formatting elements, counted by name and attributes', () => {
-    assert.deepEqual(path('<!doctype html><body><p><b><b><b><b><p>x', 'x'), ['b', 'b', 'b', 'p', 'body']);
-    assert.deepEqual(path('<!doctype html><body><p><b class=a><b class=b><b class=a><b class=a><b class=a><p>x', 'x'), ['b', 'b', 'b', 'b', 'p', 'body']);
+    assert.deepEqual(path('<!doctype html><body><p><b><b><b><b><p>x', 'x'), ['b', 'b', 'b', 'p', 'body', 'html']);
+    assert.deepEqual(path('<!doctype html><body><p><b class=a><b class=b><b class=a><b class=a><b class=a><p>x', 'x'), ['b', 'b', 'b', 'b', 'p', 'body', 'html']);
   });
   it('counts equal formatting elements after an object marker apart from those before it', () => {
-    assert.deepEqual(path('<!doctype html><body><p><b><object><b><b><b><b></object><p>x', 'x'), ['b', 'p', 'body']);
+    assert.deepEqual(path('<!doctype html><body><p><b><object><b><b><b><b></object><p>x', 'x'), ['b', 'p', 'body', 'html']);
   });
   it('moves the special element out of a formatting element with nothing open outside it', () => {
-    // A parse without html and body, as markdown.ts makes for the text of a raw block.
-    assert.deepEqual(path('<b>a<div>b</b>c', 'c', false), ['div']);
+    assert.deepEqual(path('<b>a<div>b</b>c', 'c'), ['div', 'body', 'html']);
   });
 });
 

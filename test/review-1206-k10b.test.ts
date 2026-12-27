@@ -97,8 +97,8 @@ describe('F30: tables keep content a browser moves out of them', () => {
   });
   it('reads a cell outside a row and a hidden element stays out', () => {
     const t = texts('<main><table><td>Orphan</td><p hidden>Secret</p><tr><td>A</td></tr></table></main>');
-    assert.ok(t.includes('Orphan'), JSON.stringify(t));
-    assert.ok(!t.some((x) => x.includes('Secret')));
+    // The browser gives the cell a row of its own, so it is part of the table (0.3.0).
+    assert.deepEqual(t, ['Orphan A']);
   });
   it('a row after an element directly in a table is read once, as a row of the table', () => {
     // A browser closes the div at the row start tag, so the row is the table's (0.2.53; up to 0.2.52 the tool kept the

@@ -11,7 +11,9 @@ const offline: RunOptions = { strict: false, mode: 'offline' };
 const src = (body: string): SourceInput => ({ meta: { kind: 'file', bytes: body.length }, body, base: null });
 const main = (body: string): string => `<main>${body}</main>`;
 
-describe('M8: the inline-HTML fallback never passes without a finding (0.2.65)', () => {
+// Up to 0.2.77 tags past the nesting limit were read as text with a warning. Since 0.3.0 they stop the run with exit code
+// 2, as the same page does on the HTML side.
+describe('M8: inline HTML past the nesting limit never passes without a finding (0.2.65)', () => {
   // Each tail with the text a browser shows for it, which is what the HTML side carries.
   const tails: Array<[string, string]> = [
     ['Hello <div>world', 'Lead Hello world'],
@@ -19,24 +21,15 @@ describe('M8: the inline-HTML fallback never passes without a finding (0.2.65)',
     ['Hello world', 'Lead Hello world'],
   ];
   for (const [tail, shown] of tails) {
-    it(`1040 open <span> and the tail "${tail}" carries a finding and fails under --strict`, () => {
+    it(`1040 open <span> and the tail "${tail}" stop the run`, () => {
       const md = `Lead ${'<span>'.repeat(1040)} ${tail}\n`;
-      const r = run(src(main(`<p>${shown}</p>`)), src(md), strict);
-      assert.ok(r.findings.some((f) => f.code === 'MARKDOWN_INLINE_HTML_UNSUPPORTED'), JSON.stringify(r.findings.map((f) => f.code)));
-      assert.equal(r.summary.exitCode, 1, JSON.stringify(r.findings.map((f) => f.code)));
+      assert.throws(() => run(src(main(`<p>${shown}</p>`)), src(md), strict), /HTML nesting depth \d+ exceeds the limit of 1024 levels/);
+      assert.throws(() => run(src(main(`<p>${shown}</p>`)), src(md), offline), /HTML nesting depth \d+ exceeds the limit of 1024 levels/);
     });
   }
-  it('the finding of a plain fallback is a warning of MARKDOWN_INLINE_HTML_UNSUPPORTED and exit code 0 by default', () => {
-    const r = run(src(main('<p>Lead Hello world</p>')), src(`Lead ${'<span>'.repeat(1040)} Hello <div>world\n`), offline);
-    const codes = r.findings.map((f) => f.code);
-    assert.ok(codes.includes('MARKDOWN_INLINE_HTML_UNSUPPORTED'), JSON.stringify(codes));
-    assert.equal(r.summary.exitCode, 0);
-    assert.ok(r.findings.every((f) => f.severity === 'warning'), JSON.stringify(r.findings));
-  });
-  it('a hidden tail still fails without --strict (control)', () => {
+  it('a hidden tail stops it too (control)', () => {
     for (const tail of ['<div hidden>secret', '<b hidden>secret']) {
-      const r = run(src(main('<p>Lead Hello</p>')), src(`Lead ${'<span>'.repeat(1040)} Hello ${tail}\n`), offline);
-      assert.equal(r.summary.exitCode, 1, tail + JSON.stringify(r.findings.map((f) => f.code)));
+      assert.throws(() => run(src(main('<p>Lead Hello</p>')), src(`Lead ${'<span>'.repeat(1040)} Hello ${tail}\n`), offline), /HTML nesting depth/);
     }
   });
   it('1000 open spans are below the limit and carry no finding of the fallback (control)', () => {

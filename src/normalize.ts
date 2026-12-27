@@ -1548,6 +1548,22 @@ export class LinkTargetError extends Error {
   }
 }
 
+/** Upper bound on the link target characters of one document, every link counted. The comparison keeps the targets of
+ * each block together, so a short Markdown that references one long target thousands of times, over many blocks, ran
+ * the command line out of memory and stopped it with no report (0.2.50, F7 and F12 of the outside review of
+ * 2026-12-05: 152 563 bytes of Markdown, one target referenced 2 000 times in each of 16 paragraphs, ended the process
+ * with a heap out-of-memory error, exit code 134). 64 Mi characters are 128 MiB as UTF-16. Each link counts with its
+ * text and the longer of its written and its resolved target, while the document is read (html.ts, countLink). */
+export const MAX_LINK_TARGET_TOTAL = 64 * 1024 * 1024;
+
+/** The links of one document are longer together than MAX_LINK_TARGET_TOTAL. run.ts names the side. */
+export class LinkTotalError extends Error {
+  constructor() {
+    super(`The link targets and link texts are longer than ${MAX_LINK_TARGET_TOTAL} characters together.`);
+    this.name = 'LinkTotalError';
+  }
+}
+
 /** Resolves a possibly relative href against a base. Returns null when it cannot be resolved. Throws a
  * LinkTargetError for a target longer than MAX_LINK_TARGET_CHARS. */
 export function resolveHref(rawHref: string, base: string | null): string | null {
@@ -2158,13 +2174,78 @@ function urlParserInput(href: string): string {
  * no ".." segment. 'uncertain': anything else, because some base could make the two meet
  * (../guide and guide are equal at the root, ?q and ./?q under a directory base).
  */
-export function relativeHrefRelation(a: string, b: string): HrefRelation {
-  const x = urlParserInput(a);
-  const y = urlParserInput(b);
-  if (x === y) return 'same';
-  const pathOf = (h: string) => h.replace(/\\/g, '/').split(/[?#]/, 1)[0] ?? '';
-  const dotDots = (h: string) => pathOf(h).split('/').filter((s) => /^(?:\.|%2e){2}$/i.test(s)).length;
-  const depth = Math.max(dotDots(x), dotDots(y)) + 1;
+export function relativeHrefRelation(a: string, b: string, forms: HrefForms = new HrefForms()): HrefRelation {
+  const x = forms.of(a);
+  const y = forms.of(b);
+  if (x.input === y.input) return 'same';
+  // Any depth past the ".." segments of both will do. A power of two keeps the number of different depths small.
+  const depth = 2 ** Math.ceil(Math.log2(Math.max(x.dotDots, y.dotDots) + 1));
+  const rx = forms.resolveAll(x, depth);
+  const ry = forms.resolveAll(y, depth);
+  if (rx === null || ry === null) return 'different';
+  if (rx === ry) return 'same';
+  return x.kind !== 'base-dependent' && x.kind === y.kind ? 'different' : 'uncertain';
+}
+
+interface HrefForm {
+  /** What the URL parser reads of the reference (urlParserInput). */
+  input: string;
+  /** The number of ".." segments in its path. */
+  dotDots: number;
+  kind: 'network' | 'absolute' | 'relative' | 'base-dependent';
+  /** Its addresses under the synthetic bases of one depth, joined, or null when the parser refuses it. */
+  resolved: Map<number, string | null>;
+}
+
+/** The most characters of resolved addresses that HrefForms keeps. */
+const MAX_HREF_FORMS = 32 * 1024 * 1024;
+
+/** What relativeHrefRelation works out of one reference, kept for the next pair it is part of (0.3.0). Pairing links by a
+ * text they share compares every reference with many others, and up to 0.2.77 each pair resolved both against twelve
+ * bases again. */
+export class HrefForms {
+  private readonly forms = new Map<string, HrefForm>();
+  private kept = 0;
+
+  of(href: string): HrefForm {
+    let form = this.forms.get(href);
+    if (form === undefined) {
+      const input = urlParserInput(href);
+      const slashed = input.replace(/\\/g, '/');
+      const path = slashed.split(/[?#]/, 1)[0] ?? '';
+      const dotDots = path.split('/').filter((s) => /^(?:\.|%2e){2}$/i.test(s)).length;
+      const kind = slashed.startsWith('//') ? 'network' : slashed.startsWith('/') ? 'absolute' : path !== '' && dotDots === 0 ? 'relative' : 'base-dependent';
+      form = { input, dotDots, kind, resolved: new Map() };
+      this.keep(input.length);
+      this.forms.set(href, form);
+    }
+    return form;
+  }
+
+  resolveAll(form: HrefForm, depth: number): string | null {
+    const known = form.resolved.get(depth);
+    if (known !== undefined) return known;
+    let joined: string | null;
+    try {
+      joined = syntheticBases(depth).map((base) => new URL(form.input, base).href).join(' ');
+    } catch {
+      joined = null;
+    }
+    this.keep(joined?.length ?? 0);
+    form.resolved.set(depth, joined);
+    return joined;
+  }
+
+  /** Starts again from nothing when the limit is reached. */
+  private keep(length: number): void {
+    this.kept += length;
+    if (this.kept <= MAX_HREF_FORMS) return;
+    this.forms.clear();
+    this.kept = length;
+  }
+}
+
+function syntheticBases(depth: number): string[] {
   const bases: string[] = [];
   for (const origin of ['https://base.invalid/', 'http://other.invalid/']) {
     for (const [segment, file, query] of [['d', 'f', '?q'], ['e', 'g', '?r']] as const) {
@@ -2172,23 +2253,5 @@ export function relativeHrefRelation(a: string, b: string): HrefRelation {
       bases.push(dir, dir + file, dir + file + query);
     }
   }
-  const resolveAll = (h: string): string | null => {
-    try {
-      return bases.map((base) => new URL(h, base).href).join(' ');
-    } catch {
-      return null;
-    }
-  };
-  const rx = resolveAll(x);
-  const ry = resolveAll(y);
-  if (rx === null || ry === null) return 'different';
-  if (rx === ry) return 'same';
-  const kind = (h: string) => {
-    const p = h.replace(/\\/g, '/');
-    if (p.startsWith('//')) return 'network';
-    if (p.startsWith('/')) return 'absolute';
-    return pathOf(h) !== '' && dotDots(h) === 0 ? 'relative' : 'base-dependent';
-  };
-  const kx = kind(x);
-  return kx !== 'base-dependent' && kx === kind(y) ? 'different' : 'uncertain';
+  return bases;
 }

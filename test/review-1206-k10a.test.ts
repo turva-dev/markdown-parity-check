@@ -68,12 +68,11 @@ describe('F6: a closing tag below a phrasing node ends a hidden or left-out elem
     passes(LEAD, 'Lead <script>a `b` c</script>');
   });
   it('F6 thousands of hidden tags with one nested closer stay fast', () => {
-    const n = 4000;
-    const md = 'Lead ' + '<span hidden>'.repeat(n) + '*</span>*' + '</span>'.repeat(n);
+    const md = (n: number): string => 'Lead ' + '<span hidden>'.repeat(n) + '*</span>*' + '</span>'.repeat(n);
     const t0 = Date.now();
-    const r = run(src(LEAD), src(md), opts);
+    passes(LEAD, md(1000));
+    assert.throws(() => run(src(LEAD), src(md(4000)), opts), /HTML nesting depth \d+ exceeds the limit of 1024 levels/);
     assert.ok(Date.now() - t0 < 5000, `took ${Date.now() - t0} ms`);
-    assert.equal(r.summary.exitCode, 1);
   });
 });
 

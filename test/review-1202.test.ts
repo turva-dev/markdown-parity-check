@@ -138,29 +138,25 @@ describe('F8: a matching selector that holds a credential (0.2.47)', () => {
   });
 });
 
+// Up to 0.2.77 every raw HTML block was parsed behind the tags of the elements open around it, and a limit on that work
+// stopped these documents. Since 0.3.0 the whole document is parsed once, so they are compared.
 describe('F2: the work of reading raw HTML blocks behind open elements is bounded (0.2.47)', () => {
   const page = '<html><body><main><p>ok</p></main></body></html>';
   const nested = (d: number, b: number) => '<div hidden>' + '<div>'.repeat(d - 1) + '\n\n' + '<hr>\n\n'.repeat(b) + '</div>'.repeat(d) + '\n\n<p>ok</p>\n';
   const anchored = (b: number) => `<div><a href='${'"'.repeat(8192)}'>` + '\n\n' + '<hr>\n\n'.repeat(b) + '</a></div>\n\n<p>ok</p>\n';
 
-  it('stops a deep stack read again for many blocks with a message that names the limit', () => {
-    assert.throws(() => run(fileSource(page), fileSource(nested(800, 1600)), offline), /Raw HTML wrapper limit exceeded/);
+  const compares = (md: string): void => {
+    const t0 = performance.now();
+    const r = run(fileSource(page), fileSource(md), offline);
+    assert.equal(r.summary.exitCode, 0);
+    assert.ok(performance.now() - t0 < 10_000, `took ${Math.round(performance.now() - t0)} ms`);
+  };
+
+  it('compares a deep stack open around many blocks', () => {
+    compares(nested(800, 1600));
   });
-  it('stops one long link target held open over many blocks', () => {
-    assert.throws(() => run(fileSource(page), fileSource(anchored(600)), offline), /Raw HTML wrapper limit exceeded/);
-  });
-  it('is a run error for the command line (exit code 2)', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mpc-1202-'));
-    try {
-      fs.writeFileSync(path.join(dir, 'a.html'), page);
-      fs.writeFileSync(path.join(dir, 'a.md'), nested(800, 1600));
-      let err = '';
-      const code = await main(['--html-file', path.join(dir, 'a.html'), '--markdown-file', path.join(dir, 'a.md'), '--format', 'json'], { stdout: () => undefined, stderr: (s) => (err += s) });
-      assert.equal(code, 2);
-      assert.match(err, /Raw HTML wrapper limit exceeded/);
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
+  it('compares one long link target held open over many blocks', () => {
+    compares(anchored(600));
   });
   it('still reads a stack and block count that a document may have (control)', () => {
     const r = run(fileSource(page), fileSource(nested(100, 200)), offline);

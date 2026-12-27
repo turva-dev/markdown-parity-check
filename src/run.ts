@@ -3,10 +3,10 @@
 
 import { AlignmentLimitError, type AlignmentLimits } from './align.js';
 import { compare, type Coverage } from './compare.js';
-import { extractHtml, HtmlExtractError, MAX_NESTING_DEPTH } from './html.js';
-import { extractMarkdown, MarkdownExtractError } from './markdown.js';
+import { extractHtml, HtmlExtractError, HtmlReopenError, MAX_NESTING_DEPTH } from './html.js';
+import { extractMarkdown, frontMatterMode, MarkdownExtractError } from './markdown.js';
 import type { Extraction, Finding } from './model.js';
-import { LinkTargetError } from './normalize.js';
+import { LinkTargetError, LinkTotalError, MAX_LINK_TARGET_TOTAL } from './normalize.js';
 import { redactFindings, shownAddress } from './report.js';
 import { TOOL_VERSION } from './version.js';
 
@@ -52,13 +52,16 @@ export interface RunOptions {
 /** Every resource limit of a run: the alignment limits plus the nesting depth both extractors accept. */
 export type RunLimits = AlignmentLimits & { maxNestingDepth: number };
 
-export { MAX_NESTING_DEPTH };
+export { MAX_LINK_TARGET_TOTAL, MAX_NESTING_DEPTH };
 
 /** Parser stack exhaustion on hostile nesting is reported as a comparison error, never as a crash. */
 function extractionError(side: 'HTML' | 'Markdown', err: unknown): RunError | null {
+  // The Markdown is written as HTML and read by the same parser, so the message names the side that caused the stop.
+  if (err instanceof HtmlReopenError) return new RunError(err.message.replace('The document', `The ${side}`));
   if (err instanceof HtmlExtractError) return new RunError(err.message, err.value);
   if (err instanceof MarkdownExtractError) return new RunError(err.message);
   if (err instanceof LinkTargetError) return new RunError(err.message);
+  if (err instanceof LinkTotalError) return new RunError(`Comparison limit exceeded: the link targets and link texts of the ${side} are longer than ${MAX_LINK_TARGET_TOTAL} characters together.`);
   if (err instanceof RangeError) return new RunError(`The ${side} could not be parsed within the call stack (${err.message}). It is nested too deeply to compare.`);
   return null;
 }
@@ -283,6 +286,12 @@ function baseReport(options: RunOptions, html: SourceMeta, markdown: SourceMeta)
 }
 
 export function run(html: SourceInput, markdown: SourceInput, options: RunOptions): Report {
+  // Before the delivery check, so a misspelled value is an error for every pair of documents.
+  try {
+    frontMatterMode(options);
+  } catch (err) {
+    throw extractionError('Markdown', err) ?? err;
+  }
   const report = baseReport(options, html.meta, markdown.meta);
 
   const delivery = deliveryFindings(markdown.meta, markdown.body);
@@ -314,8 +323,6 @@ export function run(html: SourceInput, markdown: SourceInput, options: RunOption
   report.extraction = { html: meta(h), markdown: meta(m) };
   if (h.blocks.length === 0) throw new RunError(`HTML main content is empty (strategy ${h.strategy}). There is nothing to compare.`);
   if (m.blocks.length === 0) throw new RunError('Markdown content is empty. There is nothing to compare.');
-  checkLinkTargetTotal(h, 'HTML');
-  checkLinkTargetTotal(m, 'Markdown');
 
   let result: ReturnType<typeof compare>;
   try {
@@ -330,23 +337,6 @@ export function run(html: SourceInput, markdown: SourceInput, options: RunOption
   report.findings = redactFindings(findings);
   report.summary = { result: failing ? 'fail' : 'pass', strict: options.strict, ...c, coverage: result.coverage, exitCode: failing ? 1 : 0 };
   return report;
-}
-
-/** Upper bound on the link target characters of one document, every link counted. The comparison keeps the targets of
- * each block together, so a short Markdown that references one long target thousands of times, over many blocks, ran
- * the command line out of memory and stopped it with no report (0.2.50, F7 and F12 of the outside review of
- * 2026-12-05: 152 563 bytes of Markdown, one target referenced 2 000 times in each of 16 paragraphs, ended the process
- * with a heap out-of-memory error, exit code 134). 64 Mi characters are 128 MiB as UTF-16. */
-export const MAX_LINK_TARGET_TOTAL = 64 * 1024 * 1024;
-
-function checkLinkTargetTotal(e: Extraction, side: string): void {
-  let total = 0;
-  for (const b of e.blocks) {
-    for (const l of b.links) {
-      total += (l.resolved ?? l.rawHref).length + l.text.length;
-      if (total > MAX_LINK_TARGET_TOTAL) throw new RunError(`Comparison limit exceeded: the link targets and link texts of the ${side} are longer than ${MAX_LINK_TARGET_TOTAL} characters together.`);
-    }
-  }
 }
 
 export function errorReport(options: RunOptions, html: SourceMeta | null, markdown: SourceMeta | null, message: string, value?: string): Report {
