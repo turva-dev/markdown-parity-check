@@ -197,9 +197,13 @@ describe('referenceThrough', () => {
     const PIECES = ['/', '/', '//', 'a', 'b.html', '.', '..', '%2e', '?', '?q=1', '#', '#f', '\\', 'h.example', ' ', '\t', 'https:', 'http:/', ':', ''];
     const some = (n: number): string => Array.from({ length: Math.floor(next() * n) }, () => PIECES[Math.floor(next() * PIECES.length)]!).join('');
     const PAGES = ['https://page.example/dir/file.html?x=1#y', 'http://page.example/', 'http://other.example/a/b/c/d/e/'];
+    // The URL parser of Node 22 drops the empty query of a base, as in "/x?", when the reference is empty or only a fragment.
+    // Chromium, Firefox, WebKit and Node 24 and 26 keep it. Where the parser has that fault, both sides are read without the empty query.
+    const dropsEmptyQuery = !new URL('', 'https://page.example/x?').href.endsWith('?');
     const through = (target: string, base: string): string | null => {
       try {
-        return new URL(target, base).href;
+        const { href } = new URL(target, base);
+        return dropsEmptyQuery ? href.replace(/^([^?#]*)\?(?=#|$)/, '$1') : href;
       } catch {
         return null;
       }
