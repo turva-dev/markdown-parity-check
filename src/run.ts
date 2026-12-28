@@ -3,6 +3,7 @@
 
 import { AlignmentLimitError, type AlignmentLimits } from './align.js';
 import { compare, type Coverage } from './compare.js';
+import { effectiveType } from './contenttype.js';
 import { extractHtml, HtmlExtractError, HtmlReopenError, MAX_NESTING_DEPTH } from './html.js';
 import { extractMarkdown, frontMatterMode, MarkdownExtractError } from './markdown.js';
 import type { Extraction, Finding } from './model.js';
@@ -178,12 +179,34 @@ function doctypeHtmlAt(body: string, i: number): boolean {
   return DOCTYPE_HTML_AT.test(body);
 }
 
-/** The body after any comments, processing instructions (an XML declaration among them) and declarations other than
- * a doctype html that come before its first content (MP-19). An unclosed comment or instruction leaves the rest as it is. */
+/** A character reference in front of the first content, at one position. The HTML tokenizer takes a numeric one with
+ * or without ";", the two named white space references need it. Sticky, so one read per position. */
+const SPACE_REFERENCE_AT = /&(?:#(?:x([0-9a-f]+)|([0-9]+));?|(?:Tab|NewLine);)/iy;
+
+/** The length of a reference at `i` that stands for HTML white space, or 0. A browser ignores it in front of the
+ * doctype, and a Markdown renderer writes it out as white space. A reference to U+00A0 is not one: it is text. */
+function spaceReferenceAt(body: string, i: number): number {
+  SPACE_REFERENCE_AT.lastIndex = i;
+  const hit = SPACE_REFERENCE_AT.exec(body);
+  if (hit === null) return 0;
+  const [all, hex, decimal] = hit;
+  if (hex === undefined && decimal === undefined) return all === '&Tab;' || all === '&NewLine;' ? all.length : 0;
+  const code = hex === undefined ? Number.parseInt(decimal!, 10) : Number.parseInt(hex, 16);
+  return code === 9 || code === 10 || code === 12 || code === 13 || code === 32 ? all.length : 0;
+}
+
+/** The body after any comments, processing instructions (an XML declaration among them), declarations other than
+ * a doctype html and white space references that come before its first content (MP-19). An unclosed comment or
+ * instruction leaves the rest as it is. */
 function afterPrologue(body: string): string {
   let i = 0;
   for (;;) {
     while (i < body.length && /\s/.test(body[i]!)) i++;
+    const reference = spaceReferenceAt(body, i);
+    if (reference > 0) {
+      i += reference;
+      continue;
+    }
     let end: number;
     if (body.startsWith('<!--', i)) {
       // A comment ends as the HTML standard says, not at the first "-->" after the opening (0.2.51, F58 of the outside
@@ -234,19 +257,26 @@ function afterPrologue(body: string): string {
 }
 
 /** Findings about how the Markdown was delivered, produced by the URL mode before extraction. The value of each is on
- * the Markdown side, so it is in after (0.2.73): before is the HTML side in every finding. */
+ * the Markdown side, so it is in after (0.2.73): before is the HTML side in every finding. The library exports this one, and
+ * its findings are masked like those of a report (0.3.1). */
 export function deliveryFindings(md: SourceMeta, body: string): Finding[] {
+  return redactFindings(rawDeliveryFindings(md, body));
+}
+
+function rawDeliveryFindings(md: SourceMeta, body: string): Finding[] {
   const out: Finding[] = [];
   if (md.kind !== 'url') return out;
-  const ct = (md.contentType ?? '').toLowerCase();
-  const type = ct.split(';')[0]!.trim();
+  // The type a browser takes from the header, also from a value that joins several lines. A header with no value that
+  // parses is an unexpected type; its first part still counts for the HTML test.
+  const type = effectiveType(md.contentType)?.essence ?? null;
+  const named = type ?? (md.contentType ?? '').split(';')[0]!.trim().toLowerCase();
   // "<html/lang=en>" is an html start tag too: the tag name ends at white space, "/" or ">" (0.2.51, F58).
   const looksHtml = /^\s*(?:<!doctype\s*html|<html[\s/>])/i.test(afterPrologue(body));
   if (md.status !== undefined && md.status >= 400) {
     out.push({ code: 'DELIVERY_HTTP_ERROR', severity: 'error', direction: 'markdown_only', message: `The Markdown request returned HTTP ${md.status}. The error page is not treated as content.`, after: String(md.status) });
     return out;
   }
-  if (type === 'text/html' || type === 'application/xhtml+xml' || looksHtml) {
+  if (named === 'text/html' || named === 'application/xhtml+xml' || looksHtml) {
     out.push({ code: 'DELIVERY_MARKDOWN_IS_HTML', severity: 'error', direction: 'markdown_only', message: `The request with Accept: text/markdown returned HTML (Content-Type ${md.contentType ?? 'missing'}). The site does not deliver a Markdown representation at this address.`, after: md.contentType ?? '' });
     return out;
   }
@@ -294,7 +324,7 @@ export function run(html: SourceInput, markdown: SourceInput, options: RunOption
   }
   const report = baseReport(options, html.meta, markdown.meta);
 
-  const delivery = deliveryFindings(markdown.meta, markdown.body);
+  const delivery = rawDeliveryFindings(markdown.meta, markdown.body);
   if (delivery.some((f) => f.severity === 'error')) {
     report.findings = redactFindings(delivery);
     const c = count(delivery);

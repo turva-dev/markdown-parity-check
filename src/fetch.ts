@@ -9,6 +9,7 @@ import dns from 'node:dns';
 import zlib from 'node:zlib';
 import type { Readable } from 'node:stream';
 import type { LookupFunction } from 'node:net';
+import { effectiveType } from './contenttype.js';
 import { assertPublicHost, assertPublicResolved, BlockedAddressError, ipVersion } from './netguard.js';
 import { maskBareUserinfo, maskEnteredValue, maskUrl, movedUserinfoMask, redactText, shownForEntry } from './normalize.js';
 import { TOOL_NAME, TOOL_VERSION } from './version.js';
@@ -82,7 +83,8 @@ export function validateUrl(input: string): URL {
     throw new FetchError('invalid_url', input, `Not a valid absolute URL: ${maskEnteredValue(input)}`);
   }
   if (u.protocol !== 'http:' && u.protocol !== 'https:') {
-    throw new FetchError('protocol', input, `Only http and https URLs are fetched (got ${u.protocol}).`);
+    // Without a scheme, user:password@host.example/p is a URL whose scheme is the user name (0.3.1), so it is not repeated.
+    throw new FetchError('protocol', input, `Only http and https URLs are fetched${input.includes('@') ? '' : ` (got ${u.protocol})`}.`);
   }
   if (u.username !== '' || u.password !== '') {
     throw new FetchError('invalid_url', input, 'URLs with embedded credentials are refused.');
@@ -126,137 +128,199 @@ function decoderFor(label: string): InstanceType<typeof TextDecoder> | null {
   }
 }
 
-/** The charset parameter of a Content-Type value, lower-cased, or null. The parameters are read as the WHATWG MIME
- * parser reads them (0.2.51, F21 of the outside review of 2026-12-05): after the type and subtype, name=value pairs
- * separated by ";", a quoted value ending at its unescaped closing quote (a backslash escapes the next character), the
- * first non-empty charset wins. A "charset=" inside another parameter's quoted value is text of that value, not a
- * parameter: a server could otherwise show this tool a different encoding than a browser uses and hide content from
- * the comparison. A parameter is its own name (0.2.45, R21.3): x-charset=... is another parameter. */
-function headerCharset(contentType: string | null): string | null {
-  const s = contentType ?? '';
-  let i = s.indexOf(';');
-  while (i >= 0 && i < s.length) {
-    i++; // past the ";"
-    while (i < s.length && (s[i] === ' ' || s[i] === '\t')) i++;
-    let j = i;
-    while (j < s.length && s[j] !== ';' && s[j] !== '=') j++;
-    if (j >= s.length || s[j] === ';') {
-      // A name with no value is no parameter.
-      i = j >= s.length ? -1 : j;
+/** White space as the HTML prescan and the meta content algorithm count it: tab, LF, FF, CR and space. */
+const isAsciiSpace = (c: string | undefined): boolean => c === ' ' || c === '\t' || c === '\n' || c === '\f' || c === '\r';
+const isAsciiLetter = (c: string | undefined): boolean => c !== undefined && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'));
+
+/** The labels of the Encoding standard's "replacement" encoding, which TextDecoder refuses. */
+const REPLACEMENT_LABELS = new Set(['csiso2022kr', 'hz-gb-2312', 'iso-2022-cn', 'iso-2022-cn-ext', 'iso-2022-kr', 'replacement']);
+
+/** "get an encoding": the name of the encoding a label stands for, or null. */
+function encodingName(label: string): string | null {
+  const known = decoderFor(label);
+  if (known) return known.encoding;
+  let a = 0;
+  let b = label.length;
+  while (a < b && isAsciiSpace(label[a])) a++;
+  while (b > a && isAsciiSpace(label[b - 1])) b--;
+  return REPLACEMENT_LABELS.has(label.slice(a, b).toLowerCase()) ? 'replacement' : null;
+}
+
+/** A browser shows one U+FFFD for the whole of a document in the replacement encoding, so no text of it is read. */
+function decodeAs(name: string, buf: Buffer): string | null {
+  if (name === 'replacement') return buf.length === 0 ? '' : '\ufffd';
+  const decoder = decoderFor(name);
+  return decoder ? decoder.decode(buf) : null;
+}
+
+/** Thrown by the prescan when it runs out of bytes, which ends it wherever it is. */
+const OUT_OF_BYTES = Symbol('out of bytes');
+
+/** No tag that starts at or after this byte is looked at. */
+const PRESCAN_BYTES = 1024;
+/** How far a tag that starts before that byte is read to find its end. */
+const PRESCAN_TAG_END = 65536;
+
+/**
+ * The encoding a HTML page declares among its first 1024 bytes: the HTML standard's "prescan a byte stream to
+ * determine its encoding", step by step, because every place where this reads other than a browser lets a page show
+ * the tool one text and the visitor another. One forward pass. One step differs: the standard stops at the 1024th
+ * byte, and here a tag that starts before it is read to its end, as Chromium, Firefox and WebKit read it.
+ */
+function metaCharset(buf: Buffer): string | null {
+  const head = buf.subarray(0, PRESCAN_TAG_END).toString('latin1');
+  if (head.startsWith('<\0?\0x\0')) return 'utf-16le';
+  if (head.startsWith('\0<\0?\0x')) return 'utf-16be';
+  const n = head.length;
+  let p = 0;
+  const byte = (): string => {
+    if (p >= n) throw OUT_OF_BYTES;
+    return head[p]!;
+  };
+  const skipPast = (text: string, from: number): void => {
+    const at = head.indexOf(text, from);
+    if (at < 0) throw OUT_OF_BYTES;
+    p = at + text.length - 1;
+  };
+  /** "get an attribute": null when the tag has no further one. */
+  const attribute = (): { name: string; value: string } | null => {
+    while (isAsciiSpace(byte()) || byte() === '/') p++;
+    if (byte() === '>') return null;
+    let start = p;
+    p++; // the first byte belongs to the name even when it is "="
+    while (!isAsciiSpace(byte()) && byte() !== '/' && byte() !== '>' && byte() !== '=') p++;
+    const name = head.slice(start, p).toLowerCase();
+    while (isAsciiSpace(byte())) p++;
+    if (byte() !== '=') return { name, value: '' };
+    p++;
+    while (isAsciiSpace(byte())) p++;
+    const quote = byte();
+    if (quote === '"' || quote === "'") {
+      start = ++p;
+      while (byte() !== quote) p++;
+      return { name, value: head.slice(start, p++).toLowerCase() };
+    }
+    if (quote === '>') return { name, value: '' };
+    start = p;
+    while (!isAsciiSpace(byte()) && byte() !== '>') p++;
+    return { name, value: head.slice(start, p).toLowerCase() };
+  };
+  try {
+    for (; p < n && p < PRESCAN_BYTES; p++) {
+      if (head[p] !== '<') continue;
+      if (head.startsWith('<!--', p)) {
+        // The two hyphens of the end may be those of the opening: <!--> is a whole comment.
+        skipPast('-->', p + 2);
+      } else if (head.slice(p + 1, p + 5).toLowerCase() === 'meta' && (isAsciiSpace(head[p + 5]) || head[p + 5] === '/')) {
+        p += 5;
+        const seen = new Set<string>();
+        let gotPragma = false;
+        let needPragma: boolean | null = null;
+        // undefined: none yet. null: a charset attribute that names no encoding, which a content attribute cannot replace.
+        let charset: string | null | undefined;
+        for (let a = attribute(); a !== null; a = attribute()) {
+          if (seen.has(a.name)) continue;
+          seen.add(a.name);
+          if (a.name === 'http-equiv') {
+            if (a.value === 'content-type') gotPragma = true;
+          } else if (a.name === 'content') {
+            const found = charsetInContent(a.value);
+            if (found !== null && charset === undefined) {
+              charset = found;
+              needPragma = true;
+            }
+          } else if (a.name === 'charset') {
+            charset = encodingName(a.value);
+            needPragma = false;
+          }
+        }
+        if (needPragma === null || (needPragma && !gotPragma) || !charset) continue;
+        if (charset === 'utf-16le' || charset === 'utf-16be') return 'utf-8';
+        return charset === 'x-user-defined' ? 'windows-1252' : charset;
+      } else if (isAsciiLetter(head[p + 1]) || (head[p + 1] === '/' && isAsciiLetter(head[p + 2]))) {
+        while (!isAsciiSpace(byte()) && byte() !== '>') p++;
+        while (attribute() !== null);
+      } else if (head[p + 1] === '!' || head[p + 1] === '/' || head[p + 1] === '?') {
+        skipPast('>', p + 1);
+      }
+    }
+  } catch (err) {
+    if (err !== OUT_OF_BYTES) throw err;
+  }
+  return xmlEncoding(head.slice(0, PRESCAN_BYTES));
+}
+
+/** The HTML standard's "extracting a character encoding from a meta element". */
+function charsetInContent(value: string): string | null {
+  let at = 0;
+  for (;;) {
+    at = value.indexOf('charset', at);
+    if (at < 0) return null;
+    let p = at + 'charset'.length;
+    while (isAsciiSpace(value[p])) p++;
+    if (value[p] !== '=') {
+      at = p;
       continue;
     }
-    const name = s.slice(i, j).toLowerCase();
-    j++; // past the "="
-    let value = '';
-    if (s[j] === '"') {
-      j++;
-      while (j < s.length && s[j] !== '"') {
-        if (s[j] === '\\' && j + 1 < s.length) j++;
-        value += s[j++];
-      }
-      // What follows the closing quote, up to the next ";", belongs to no parameter.
-      const semi = s.indexOf(';', j);
-      i = semi < 0 ? -1 : semi;
-    } else {
-      const semi = s.indexOf(';', j);
-      // ASCII white space only, as the MIME parser and the encoding lookup strip it: trim() also removed U+00A0, so
-      // charset=<U+00A0>windows-1251 was read as windows-1251 where a browser finds no encoding (0.2.71, Strix deep run 2026-12-21).
-      value = (semi < 0 ? s.slice(j) : s.slice(j, semi)).replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '');
-      i = semi < 0 ? -1 : semi;
+    p++;
+    while (isAsciiSpace(value[p])) p++;
+    const q = value[p];
+    if (q === undefined) return null;
+    if (q === '"' || q === "'") {
+      const close = value.indexOf(q, p + 1);
+      return close < 0 ? null : encodingName(value.slice(p + 1, close));
     }
-    if (name === 'charset' && value !== '') return value.toLowerCase();
+    let end = p;
+    while (end < value.length && !isAsciiSpace(value[end]) && value[end] !== ';') end++;
+    return encodingName(value.slice(p, end));
   }
-  return null;
 }
 
-/** The encoding a HTML page declares in a meta element among its first 1024 bytes (the HTML standard's prescan). A
- * comment is skipped, and a declared UTF-16 is read as UTF-8, because a page that can be read this far as ASCII is not
- * UTF-16. */
-function metaCharset(buf: Buffer): string | null {
-  // A comment ends at the first > that two hyphens precede, and the two may be those of its own <!--, as in the prescan of
-  // the HTML standard: <!--> and <!---> are whole comments. Up to 0.2.70 they ran on and hid a meta charset after them
-  // (Strix deep run 2026-12-21).
-  const head = buf.subarray(0, 1024).toString('latin1').replace(/<!--(?:>|->|[\s\S]*?(?:-->|$))/g, '');
-  const start = /<meta(?=[\s/>])/gi;
-  for (let s = start.exec(head); s !== null; s = start.exec(head)) {
-    const { attrs, end } = metaAttributes(head, s.index + s[0].length);
-    start.lastIndex = end;
-    let label: string | null = null;
-    const direct = attrs.get('charset');
-    if (direct !== undefined) label = direct.trim().toLowerCase();
-    else if (attrs.get('http-equiv')?.trim().toLowerCase() === 'content-type') {
-      const m = /charset\s*=\s*["']?\s*([^\s"'>;/]+)/i.exec(attrs.get('content') ?? '');
-      if (m) label = m[1]!.toLowerCase();
-    }
-    // Every label the runtime reads as UTF-16 (utf-16, ucs-2, unicode, csunicode, ...) is read as UTF-8, because a page
-    // that can be read this far as ASCII is not UTF-16. Up to 0.2.44 only labels that began with "utf-16" were.
-    const known = label ? decoderFor(label) : null;
-    if (label && known) return known.encoding === 'utf-16le' || known.encoding === 'utf-16be' ? 'utf-8' : label;
-  }
-  return null;
-}
-
-/** The attributes of one meta start tag, read the way the HTML standard's prescan reads them: a tag ends at a ">" that
- * is outside quotes, a name is matched exactly (so data-charset is not charset), and the first occurrence of a name
- * wins. A value whose closing quote is missing is dropped. `from` is the position right after "<meta". */
-function metaAttributes(head: string, from: number): { attrs: Map<string, string>; end: number } {
-  const attrs = new Map<string, string>();
-  const n = head.length;
-  let i = from;
-  for (;;) {
-    while (i < n && /[\s/]/.test(head[i]!)) i++;
-    if (i >= n) return { attrs, end: n };
-    if (head[i] === '>') return { attrs, end: i + 1 };
-    let name = '';
-    if (head[i] === '=') name += head[i++];
-    while (i < n && !/[\s/>=]/.test(head[i]!)) name += head[i++];
-    while (i < n && /\s/.test(head[i]!)) i++;
-    let value = '';
-    let complete = true;
-    if (head[i] === '=') {
-      i++;
-      while (i < n && /\s/.test(head[i]!)) i++;
-      const q = head[i];
-      if (q === '"' || q === "'") {
-        const close = head.indexOf(q, i + 1);
-        if (close < 0) {
-          value = head.slice(i + 1);
-          complete = false;
-          i = n;
-        } else {
-          value = head.slice(i + 1, close);
-          i = close + 1;
-        }
-      } else {
-        while (i < n && !/[\s>]/.test(head[i]!)) value += head[i++];
-      }
-    }
-    const key = name.toLowerCase();
-    if (complete && !attrs.has(key)) attrs.set(key, value);
-  }
+/** The HTML standard's "get an XML encoding", which the prescan returns when it finds no meta declaration. */
+function xmlEncoding(head: string): string | null {
+  if (!head.startsWith('<?xml')) return null;
+  const end = head.indexOf('>');
+  if (end < 0) return null;
+  let p = head.slice(0, end).indexOf('encoding');
+  if (p < 0) return null;
+  p += 'encoding'.length;
+  while (p < head.length && head.charCodeAt(p) <= 0x20) p++;
+  if (head[p] !== '=') return null;
+  p++;
+  while (p < head.length && head.charCodeAt(p) <= 0x20) p++;
+  const q = head[p];
+  if (q !== '"' && q !== "'") return null;
+  const close = head.indexOf(q, p + 1);
+  if (close < 0) return null;
+  const label = head.slice(p + 1, close);
+  if (/[\x00-\x20]/.test(label)) return null;
+  const name = encodingName(label);
+  return name === 'utf-16le' || name === 'utf-16be' ? 'utf-8' : name;
 }
 
 /** HTML is decoded the way the HTML standard orders the evidence: a byte order mark, then the charset of the
  * Content-Type header, then the meta declaration, and UTF-8 when none of them names an encoding the runtime knows
  * (MP-18). The standard's own default is windows-1252; UTF-8 is this tool's default for pages that say nothing. */
-function decodeHtml(buf: Buffer, contentType: string | null): string {
+function decodeHtml(buf: Buffer, charset: string | null): string {
   const bom = buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf ? 'utf-8' : buf[0] === 0xff && buf[1] === 0xfe ? 'utf-16le' : buf[0] === 0xfe && buf[1] === 0xff ? 'utf-16be' : null;
   const fromBom = bom === null ? null : decoderFor(bom);
   if (fromBom) return fromBom.decode(buf);
-  const header = headerCharset(contentType);
-  const fromHeader = header === null ? null : decoderFor(header);
-  if (fromHeader) return fromHeader.decode(buf);
+  const header = charset === null ? null : encodingName(charset);
+  const fromHeader = header === null ? null : decodeAs(header, buf);
+  if (fromHeader !== null) return fromHeader;
   const meta = metaCharset(buf);
-  const fromMeta = meta === null ? null : decoderFor(meta);
-  return (fromMeta ?? new TextDecoder('utf-8')).decode(buf);
+  const fromMeta = meta === null ? null : decodeAs(meta, buf);
+  return fromMeta ?? new TextDecoder('utf-8').decode(buf);
 }
 
+/** The header is read as a browser reads it (effectiveType). A response whose header gives no type at all is
+ * content-sniffed by a browser and read as HTML, so its meta declaration counts, and no charset of a value that
+ * does not parse does. */
 function decodeBody(buf: Buffer, contentType: string | null): string {
-  const type = (contentType ?? '').split(';')[0]!.trim().toLowerCase();
-  if (type === 'text/html' || type === 'application/xhtml+xml') return decodeHtml(buf, contentType);
-  const charset = headerCharset(contentType) ?? 'utf-8';
+  const type = effectiveType(contentType);
+  if (type === null || type.essence === 'text/html' || type.essence === 'application/xhtml+xml') return decodeHtml(buf, type?.charset ?? null);
   try {
-    return new TextDecoder(charset, { fatal: false }).decode(buf);
+    return new TextDecoder(type.charset || 'utf-8', { fatal: false }).decode(buf);
   } catch {
     return new TextDecoder('utf-8').decode(buf);
   }
@@ -361,8 +425,16 @@ class Deadline {
 interface RawResponse {
   status: number;
   headers: http.IncomingHttpHeaders;
+  /** Every Content-Type line as received, joined with ", "; headers keeps the first one only. */
+  contentType: string | null;
   body: Buffer;
   bytes: number;
+}
+
+function contentTypeLines(raw: string[]): string | null {
+  const lines: string[] = [];
+  for (let i = 0; i + 1 < raw.length; i += 2) if (raw[i]!.toLowerCase() === 'content-type') lines.push(raw[i + 1]!);
+  return lines.length === 0 ? null : lines.join(', ');
 }
 
 function requestOnce(url: URL, address: { address: string; family: 4 | 6 }, options: FetchOptions, deadline: Deadline): Promise<RawResponse> {
@@ -436,7 +508,7 @@ function requestOnce(url: URL, address: { address: string; family: 4 | 6 }, opti
             req.destroy();
             reject(err);
           } else {
-            resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks), bytes });
+            resolve({ status: res.statusCode ?? 0, headers: res.headers, contentType: contentTypeLines(res.rawHeaders), body: Buffer.concat(chunks), bytes });
           }
         };
         stream.on('data', (chunk: Buffer) => {
@@ -548,7 +620,7 @@ async function fetchWithDeadline(input: string, options: FetchOptions, maxRedire
       redirects++;
       continue;
     }
-    const ct = res.headers['content-type'] ?? null;
+    const ct = res.contentType;
     return {
       requestedUrl: input,
       finalUrl: url.href,

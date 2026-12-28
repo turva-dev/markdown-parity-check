@@ -260,45 +260,52 @@ describe('waiting after npm publish', () => {
   });
 });
 
+/** The jobs of release.yml by name, each with its own text, comments removed. */
+function releaseJobs(): Record<string, string> {
+  const yml = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'release.yml'), 'utf8');
+  const code = yml.split('\n').filter((l) => !l.trimStart().startsWith('#')).join('\n');
+  const body = code.slice(code.indexOf('\njobs:\n') + 1);
+  const heads = [...body.matchAll(/^ {2}([a-z][a-z-]*):\n/gm)];
+  const out: Record<string, string> = {};
+  heads.forEach((m, i) => {
+    out[m[1]!] = body.slice(m.index!, heads[i + 1]?.index ?? body.length);
+  });
+  return out;
+}
+
 describe('release workflow', () => {
-  it('waits after publishing, checks before publishing without waiting, and never republishes an existing version', () => {
-    const yml = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'release.yml'), 'utf8');
-    const step = yml.slice(yml.indexOf('- name: Publish to npm unless the registry already has this exact tarball'), yml.indexOf('- name: Create the GitHub release'));
-    const checks = [...step.matchAll(/node release-pack\/release-check\.js[^\n]*/g)].map((m) => m[0]);
-    assert.equal(checks.length, 2);
-    assert.equal(checks[0]!.includes('--wait-for-publish'), false, 'the first check decides whether to publish and must answer at once');
-    assert.match(checks[1]!, /--wait-for-publish --attempts 40 --interval-ms 15000$/);
-    assert.equal((step.match(/npm publish /g) ?? []).length, 1);
-    assert.match(step, /if \[ "\$CHECK" -eq 10 \]; then\s+(?:#[^\n]*\n\s+)*npm publish /);
+  const parts = releaseJobs();
+
+  it('publishes only when the registry answers 404, and every release waits for the registry copy and its provenance', () => {
+    const publish = parts.publish!;
+    assert.equal((publish.match(/npm publish /g) ?? []).length, 1);
+    assert.match(publish, /if \[ "\$STATUS" = 404 \]; then\s+npm publish /);
+    const checks = [...parts.verify!.matchAll(/node tools\/release-check\.ts[^\n]*/g)].map((m) => m[0]);
+    assert.equal(checks.length, 1);
+    assert.match(checks[0]!, /--commit "\$RELEASE_SHA"/);
+    assert.match(checks[0]!, /--repository "https:\/\/github\.com\/\$GITHUB_REPOSITORY"/);
+    assert.match(checks[0]!, /--wait-for-publish --attempts 40 --interval-ms 15000$/);
+    assert.doesNotMatch(parts.verify!, /\n {4}if:/, 'the check runs whether or not this run published');
   });
   it('hands npm publish a path that starts with ./ or /, because npm reads name/file.tgz as a GitHub shorthand and tries a git clone', () => {
-    const yml = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'release.yml'), 'utf8');
-    const code = yml.split('\n').filter((l) => !l.trimStart().startsWith('#')).join('\n');
-    const args = [...code.matchAll(/npm publish +("?)([^\s"]+)/g)].map((m) => m[2]!);
+    const args = [...Object.values(parts).join('\n').matchAll(/npm publish +("?)([^\s"]+)/g)].map((m) => m[2]!);
     assert.ok(args.length >= 1);
     for (const a of args) assert.match(a, /^(\.\/|\/)/, 'npm publish argument ' + a);
   });
 });
 
 // Round 24, P2-7: the permission that lets npm trusted publishing issue a token belongs to a job with no checkout, no install
-// and no tests; the only repository code it runs is release-check.js, whose hash it checks. These tests read the workflow text, so moving id-token: write back next to the tests fails one of them.
+// and no tests. These tests read the workflow text, so moving id-token: write back next to the tests fails one of them.
 describe('release workflow permissions', () => {
   const yml = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'release.yml'), 'utf8');
-  const jobs = (text: string): Record<string, string> => {
-    const body = text.slice(text.indexOf('\njobs:\n') + 1);
-    const heads = [...body.matchAll(/^ {2}([a-z][a-z-]*):\n/gm)];
-    const out: Record<string, string> = {};
-    heads.forEach((m, i) => {
-      out[m[1]!] = body.slice(m.index!, heads[i + 1]?.index ?? body.length);
-    });
-    return out;
-  };
-  const parts = jobs(yml);
+  const parts = releaseJobs();
 
-  it('has a build, a publish and a release job, in that order of dependency, and the build job still waits for a successful CI push run', () => {
-    assert.deepEqual(Object.keys(parts), ['build', 'publish', 'release']);
-    assert.match(parts.publish!, /\n {4}needs: build\n/);
-    assert.match(parts.release!, /\n {4}needs: \[build, publish\]\n/);
+  it('runs its jobs one after the other, and the build job still waits for a successful CI push run', () => {
+    assert.deepEqual(Object.keys(parts), ['build', 'test', 'publish', 'verify', 'release']);
+    assert.match(parts.test!, /\n {4}needs: build\n/);
+    assert.match(parts.publish!, /\n {4}needs: \[build, test\]\n/);
+    assert.match(parts.verify!, /\n {4}needs: \[build, publish\]\n/);
+    assert.match(parts.release!, /\n {4}needs: \[build, verify\]\n/);
     assert.match(parts.build!, /github\.event\.workflow_run\.conclusion == 'success'/);
     assert.match(parts.build!, /github\.event\.workflow_run\.event == 'push'/);
     assert.match(parts.build!, /head_repository\.full_name == github\.repository/);
@@ -310,27 +317,23 @@ describe('release workflow permissions', () => {
     assert.match(parts.publish!, /\n {4}permissions:\n {6}id-token: write\n {4}steps:/);
     assert.doesNotMatch(parts.publish!, /actions\/checkout|npm ci|npm test|npm run|contents: write/);
   });
-  it('the build job holds read access only and publishes nothing, and the release job holds contents: write and no token for npm', () => {
-    assert.match(parts.build!, /\n {4}permissions:\n {6}contents: read\n/);
-    assert.match(parts.build!, /npm test/);
-    assert.doesNotMatch(parts.build!, /id-token|npm publish|contents: write/);
+  it('the other jobs publish nothing, and only the release job can write', () => {
+    for (const name of ['build', 'test', 'verify']) {
+      assert.match(parts[name]!, /\n {4}permissions:\n {6}contents: read\n/, name);
+      assert.doesNotMatch(parts[name]!, /id-token|npm publish|contents: write/, name);
+    }
+    assert.match(parts.test!, /npm test/);
     assert.match(parts.release!, /\n {4}permissions:\n {6}contents: write\n/);
     assert.doesNotMatch(parts.release!, /id-token|npm publish|npm ci|actions\/checkout|NODE_AUTH_TOKEN/);
   });
-  it('the publish job checks the hash of the tarball the build job packed before it publishes', () => {
-    const check = parts.publish!.indexOf('- name: Check that the tarball is the file the build job packed');
-    const publish = parts.publish!.indexOf('- name: Publish to npm unless the registry already has this exact tarball');
-    assert.ok(check > 0 && publish > check, 'the hash check must come before the publish step');
-    assert.match(parts.publish!, /EXPECTED: \$\{\{ needs\.build\.outputs\.sha256 \}\}/);
+  it('every job that uses the packed tarball checks it against the hash the build job recorded', () => {
     assert.match(parts.build!, /sha256: \$\{\{ steps\.stage\.outputs\.sha256 \}\}/);
-  });
-  it('the publish job checks the hash of release-check.js, the one repository script it runs, before it publishes', () => {
-    const check = parts.publish!.indexOf('- name: Check that release-check.js is the file the build job built');
-    const publish = parts.publish!.indexOf('- name: Publish to npm unless the registry already has this exact tarball');
-    assert.ok(check > 0 && publish > check, 'the release-check hash check must come before the publish step');
-    assert.match(parts.publish!, /EXPECTED: \$\{\{ needs\.build\.outputs\.check_sha256 \}\}/);
-    assert.match(parts.build!, /check_sha256: \$\{\{ steps\.stage\.outputs\.check_sha256 \}\}/);
-    assert.match(parts.build!, /check_sha256=\$\(sha256sum release-pack\/release-check\.js/);
+    for (const name of ['publish', 'verify']) {
+      assert.match(parts[name]!, /EXPECTED: \$\{\{ needs\.build\.outputs\.sha256 \}\}/, name);
+      assert.match(parts[name]!, /"\$ACTUAL" != "\$EXPECTED"/, name);
+    }
+    const check = parts.publish!.indexOf('!= "$EXPECTED"');
+    assert.ok(check > 0 && parts.publish!.indexOf('npm publish') > check, 'the hash check must come before npm publish');
   });
   it('every action is pinned to a full commit SHA', () => {
     const uses = [...yml.matchAll(/^\s*(?:- )?uses: (\S+)/gm)].map((m) => m[1]!);

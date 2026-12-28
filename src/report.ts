@@ -11,9 +11,20 @@ export function redactReport(report: Report): Report {
   return mapStrings(withSourceAddressesMasked(report), redactText, MASKED);
 }
 
-// The findings arrays that redactFindings has already masked. The masking is not idempotent (https://*** reads as
-// https://***/ a second time), so redactReport leaves them as they are.
-const MASKED = new WeakSet<object>();
+// The findings arrays that redactFindings has already masked, each with the strings it held then. The masking is not
+// idempotent (https://*** reads as https://***/ a second time), so redactReport leaves those strings as they are. Any
+// other string was put there afterwards and is masked (0.3.1; up to 0.3.0 the whole array was left as it was, so a finding
+// that a caller added to it was shown unmasked).
+const MASKED = new WeakMap<object, ReadonlySet<string>>();
+
+function stringsOf(value: unknown): Set<string> {
+  const out = new Set<string>();
+  mapStrings(value, (s) => {
+    out.add(s);
+    return s;
+  });
+  return out;
+}
 
 /** An address in the form maskEnteredValue gives a typed value with white space: ***@ and the text after the last "@",
  * with ?*** in place of a query. Masking it a second time read ?*** as a parameter name and wrote ?***=*** (0.2.75). */
@@ -51,7 +62,7 @@ function withSourceAddressesMasked(report: Report): Report {
  * them as they are, because masking them a second time changes some shapes: https://*** gains a slash. */
 export function redactFindings<T extends object>(findings: T): T {
   const out = mapStrings(findings, redactText);
-  MASKED.add(out);
+  MASKED.set(out, stringsOf(out));
   return out;
 }
 
@@ -60,25 +71,25 @@ export function redactFindings<T extends object>(findings: T): T {
  * masked it a second time (0.2.50, first independent check of 2026-12-06: an excerpt with "(/" printed "(///"). Only
  * src/deadline.ts calls it, with the findings of a report that run returned in the worker. */
 export function adoptMaskedFindings<T extends object>(findings: T): T {
-  if (findings && typeof findings === 'object') MASKED.add(findings);
+  if (findings && typeof findings === 'object') MASKED.set(findings, stringsOf(findings));
   return findings;
 }
 
-/** A copy of the value with fn applied to every string in it, however deep. An object or array in skip is kept as it
- * is. */
-function mapStrings<T>(value: T, fn: (s: string) => string, skip?: WeakSet<object>): T {
-  const walk = (v: unknown): unknown => {
-    if (typeof v === 'string') return fn(v);
-    if (skip && v && typeof v === 'object' && skip.has(v)) return v;
-    if (Array.isArray(v)) return v.map(walk);
+/** A copy of the value with fn applied to every string in it, however deep. In an object or array of `done` the strings
+ * that it holds there are kept as they are. */
+function mapStrings<T>(value: T, fn: (s: string) => string, done?: WeakMap<object, ReadonlySet<string>>): T {
+  const walk = (v: unknown, kept: ReadonlySet<string> | undefined): unknown => {
+    if (typeof v === 'string') return kept?.has(v) ? v : fn(v);
     if (v && typeof v === 'object') {
+      const own = done?.get(v) ?? kept;
+      if (Array.isArray(v)) return v.map((x) => walk(x, own));
       const out: Record<string, unknown> = {};
-      for (const [k, val] of Object.entries(v as Record<string, unknown>)) out[k] = walk(val);
+      for (const [k, val] of Object.entries(v as Record<string, unknown>)) out[k] = walk(val, own);
       return out;
     }
     return v;
   };
-  return walk(value) as T;
+  return walk(value, undefined) as T;
 }
 
 /** A value that came from a page or from an argument stays on its own line of the text report. A line feed or a

@@ -146,7 +146,7 @@ describe('linear-time redaction and address parsing (0.2.2)', () => {
   it('redactText gives the same result as the old expression on random text', () => {
     const next = prng(20260911);
     let compared = 0;
-    for (let i = 0; i < 20000; i++) {
+    for (let i = 0; i < 28000; i++) {
       const text = randomText(next, TEXT_PIECES, 24);
       // 0.2.43: a token that movedUserinfoMask reads as hiding user information is shown as a link target is, which the
       // old expression does not do, so those texts are the one difference and are left out of this comparison.
@@ -156,7 +156,9 @@ describe('linear-time redaction and address parsing (0.2.2)', () => {
       // 0.2.50: a second URL that opens right after a "(" in the same token is masked as a URL of its own (F56 of the
       // outside review of 2026-12-05), where the old expression read the whole token as one URL and left the second
       // one's fragment and user information in place. Texts with a "(" followed by a path or a dotted name are left out.
-      if (maskMovedUserinfoTokens(before) !== before || findUserinfoSpans(before, true).some((s) => s.from - s.start === 2) || /\([^\s<>"'()]*(?:[\/\\?#]|\.[a-z])/iu.test(before)) continue;
+      // 0.3.1: behind a bare host a ")" or a quote sets a second address apart as well, and a "?" ends a bare host when a
+      // fragment with a value follows. Those texts are left out too: test/review-1228-masking.test.ts has fixed examples.
+      if (maskMovedUserinfoTokens(before) !== before || findUserinfoSpans(before, true).some((s) => s.from - s.start === 2) || /[()"'][^\s<>"'()]*(?:[\/\\?#:]|\.[a-z])|\?[^\s<>]*#[^\s<>]*=/iu.test(before)) continue;
       compared++;
       // 0.2.50: redactText ends with one more pass of maskAuthorityUserinfo, for a user information that the URL rewrite
       // brings behind "//" (fuzz of 2026-12-06). Where that pass changes the old result, the old result with the pass is
@@ -165,7 +167,7 @@ describe('linear-time redaction and address parsing (0.2.2)', () => {
       const withLastPass = stripControlChars(maskAuthorityUserinfo(old, true));
       assert.equal(redactText(text), withLastPass === old ? old : withLastPass, JSON.stringify(text));
     }
-    assert.ok(compared > 15000, `compared ${compared} of 20000`);
+    assert.ok(compared > 15000, `compared ${compared} of 28000`);
   });
 
   it('redactText still masks every kind of URL-like run', () => {

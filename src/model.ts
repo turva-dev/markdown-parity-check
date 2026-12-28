@@ -18,10 +18,13 @@ export interface Link {
   /** What a report shows for a link such as #x that leads to the page itself, set with baseMasked: the masked address of
    * the page (markBaseMaskedLinks). Never compared. */
   pageShown?: string;
-  /** A relative target that only the HTML page's own <base href> resolved, with no base URL given by the caller. The
-   * Markdown side has no such base, so the same written target there cannot be confirmed to point to the same place
-   * (compare.ts). Never shown. */
+  /** A target that the page's own <base href> resolved to another address than the base URL of the caller gives, or that
+   * the caller gave no base URL for. A side without a base cannot be confirmed to point to the same place with the same
+   * written target (compare.ts). Never shown. */
   viaDeclaredBase?: boolean;
+  /** Set on an unresolved target when the page's own <base href> is relative and the caller gave no base URL: the target
+   * as a reference from the address of the page, or null when that cannot be told. Never shown. */
+  baseRef?: string | null;
   /** The link was made by GFM out of a hidden part of a URL (a query value, the fragment or user information), so
    * a report shows neither its text nor its target. See insideHiddenUrlPart in normalize.ts. */
   masked?: boolean;

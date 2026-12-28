@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { relativeHrefRelation } from '../src/normalize.js';
+import { referenceApartFrom, referencesApart, relativeHrefRelation } from '../src/normalize.js';
 
 // relativeHrefRelation makes a claim about every http or https base: 'same' means the two references resolve
 // equal under all of them, and 'different' means under none. This checks both claims against real resolution
@@ -41,6 +41,8 @@ describe('relativeHrefRelation against real bases', () => {
       }
     };
     const counts = { same: 0, different: 0, uncertain: 0 };
+    let apart = 0;
+    let fromAddress = 0;
     for (let t = 0; t < 6000; t++) {
       const a = reference();
       const b = rnd() < 0.5 ? variant(a) : reference();
@@ -50,6 +52,16 @@ describe('relativeHrefRelation against real bases', () => {
       if (ra.includes(null) || rb.includes(null)) continue;
       const relation = relativeHrefRelation(a, b);
       counts[relation]++;
+      // referencesApart makes the claim of 'different' for some of the pairs that relativeHrefRelation leaves open (0.3.1).
+      if (referencesApart(a, b)) {
+        if (relation === 'uncertain') apart++;
+        for (let k = 0; k < bases.length; k++) assert.notEqual(ra[k], rb[k], `apart ${JSON.stringify(a)} and ${JSON.stringify(b)} under ${bases[k]}`);
+      }
+      const address = rb[t % bases.length]!;
+      if (referenceApartFrom(a, address)) {
+        fromAddress++;
+        for (let k = 0; k < bases.length; k++) assert.notEqual(ra[k], address, `apart ${JSON.stringify(a)} from ${address} under ${bases[k]}`);
+      }
       if (relation === 'uncertain') continue;
       for (let k = 0; k < bases.length; k++) {
         const where = `${JSON.stringify(a)} and ${JSON.stringify(b)} under ${bases[k]}`;
@@ -58,5 +70,6 @@ describe('relativeHrefRelation against real bases', () => {
       }
     }
     assert.ok(counts.same > 500 && counts.different > 500, JSON.stringify(counts));
+    assert.ok(apart > 500 && fromAddress > 500, `apart ${apart} ${fromAddress}`);
   });
 });

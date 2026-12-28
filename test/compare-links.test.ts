@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { diffNumbers, pairLinks } from '../src/compare.js';
 import type { Link } from '../src/model.js';
-import { looseNormalize, relativeHrefRelation } from '../src/normalize.js';
+import { looseNormalize, relativeHrefExcludes, relativeHrefRelation } from '../src/normalize.js';
 
 // Strips only U+0000 to U+0020 from both ends, the rule of trimHref in src/normalize.ts (MP-16), written here as an
 // independent plain loop. String.prototype.trim would also strip the no-break space and the other Unicode spaces,
@@ -20,6 +20,13 @@ function trimLow(href: string): string {
   while (start < end && href.charCodeAt(start) <= 0x20) start++;
   while (end > start && href.charCodeAt(end - 1) <= 0x20) end--;
   return href.slice(start, end);
+}
+
+/** Whether a difference between two targets is an error and not a warning (0.3.1). */
+function certain(a: Link, b: Link): boolean {
+  if (a.resolved !== null && b.resolved !== null) return true;
+  if (a.resolved === null && b.resolved === null) return relativeHrefRelation(a.rawHref, b.rawHref) !== 'uncertain';
+  return a.resolved === null ? relativeHrefExcludes(a.rawHref, b.resolved!, false) : relativeHrefExcludes(b.rawHref, a.resolved, false);
 }
 
 function oldSameTarget(a: Link, b: Link): boolean {
@@ -136,11 +143,33 @@ describe('indexed link pairing and counted number diff (0.2.12)', () => {
     const next = prng(20260926);
     const pick = <T>(xs: readonly T[]) => xs[Math.floor(next() * xs.length)]!;
     const list = () => Array.from({ length: Math.floor(next() * 9) }, () => ({ text: pick(TEXTS), ...pick(SHAPES) }));
+    let repaired = 0;
     for (let i = 0; i < 5000; i++) {
       const h = list();
       const m = list();
-      assert.deepEqual(pairLinks(h, m), oldPairLinks(h, m), JSON.stringify({ h, m }));
+      const expected = oldPairLinks(h, m);
+      // 0.3.1: when every link has a pair, pairs that cross go by position if the labels then agree one by one. A label of
+      // punctuation alone, which the loose reading does not see, keeps the pair that its target gave. The pairs by label
+      // stay when they tell as many changed targets.
+      const crossed = expected.pairs.filter(([a, b]) => a !== b);
+      if (crossed.length > 0 && expected.missing.length === 0 && expected.added.length === 0
+        && crossed.every(([a]) => looseNormalize(h[a]!.text) !== '')
+        && h.map((l) => looseNormalize(l.text)).join('\n') === m.map((l) => looseNormalize(l.text)).join('\n')) {
+        const byPlace = h.map((_, k): [number, number] => [k, k]);
+        const count = (ps: Array<[number, number]>): [number, number] => {
+          const apart = ps.filter(([a, b]) => !oldSameTarget(h[a]!, m[b]!));
+          return [apart.filter(([a, b]) => certain(h[a]!, m[b]!)).length, apart.length];
+        };
+        const [placeSure, placeAll] = count(byPlace);
+        const [labelSure, labelAll] = count(expected.pairs);
+        if (placeSure > labelSure || (placeSure === labelSure && placeAll > labelAll)) {
+          repaired++;
+          expected.pairs = byPlace;
+        }
+      }
+      assert.deepEqual(pairLinks(h, m), expected, JSON.stringify({ h, m }));
     }
+    assert.ok(repaired > 0, `repaired ${repaired}`);
   });
 
   it('diffNumbers gives the same result as the old scans on random lists', () => {

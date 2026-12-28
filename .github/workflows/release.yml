@@ -8,23 +8,30 @@ permissions:
   contents: read
 # Two release runs never overlap. A run that waits is not cancelled by the one in progress, but GitHub keeps
 # one waiting run per group, so a newer run cancels an older waiting one. That older commit is then not
-# released, and the newer push releases its own commit.
+# released, and the newer push releases its own commit. Only a run that can release joins that group: a
+# fork's pull request from a branch named main, or a failed CI run, gets a group of its own and cancels nothing.
 concurrency:
-  group: release
+  group: >-
+    ${{ github.event.workflow_run.conclusion == 'success' &&
+    github.event.workflow_run.event == 'push' &&
+    github.event.workflow_run.head_repository.full_name == github.repository &&
+    'release' || format('release-skipped-{0}', github.run_id) }}
   cancel-in-progress: false
 env:
   RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
-# Three jobs, so that the permission that lets npm trusted publishing issue a token (id-token: write) belongs to a job
-# that runs no checkout, no install and no tests of this repository or its dependencies:
-#   build    packs the tarball once and runs the install, type check and tests that decide whether it may be released.
-#            It holds read access only and no OIDC token.
-#   publish  holds id-token: write and nothing else. It has no checkout, no install and no tests. The only code of this
-#            repository it runs is release-check.js, compiled in the build job and handed over in the artifact. It checks
-#            the SHA-256 hash of the tarball and of release-check.js against the hashes the build job recorded, publishes
-#            the tarball and compares the registry copy with it.
-#   release  holds contents: write, creates the GitHub release and attaches the registry copy that publish verified.
+# Five jobs, one after the other, so that no code that could change the package or use a permission runs beside it:
+#   build    packs the tarball and writes the release notes once, and records the SHA-256 hash of both. The only
+#            dependency code it runs is the locked TypeScript compiler. It runs no tests.
+#   test     runs the type check and the tests of the same commit, after checking that its own build packs the same
+#            files. Nothing is published unless it passes, and nothing it writes is used later.
+#   publish  holds id-token: write, which lets npm trusted publishing issue a token, and nothing else. It has no
+#            checkout and no install, and it runs no code of this repository or of its dependencies. It checks the
+#            tarball against the build job's hash and publishes it, unless the registry already has the version.
+#   verify   holds read access only. It runs tools/release-check.ts of the released commit with no install: the
+#            registry copy must be byte-identical to the packed tarball and its provenance must name this commit.
+#   release  holds contents: write, creates the GitHub release and attaches the registry copy that verify checked.
 # The tarball that is packed is the file that is published to npm, compared with the registry copy and attached to the
-# release. Nothing is rebuilt between the jobs; the hash in the build job's outputs is what ties them together.
+# release. Nothing is rebuilt for publication; the hashes in the build job's outputs are what tie the jobs together.
 jobs:
   build:
     if: >-
@@ -41,7 +48,7 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       tarball: ${{ steps.meta.outputs.tarball }}
       sha256: ${{ steps.stage.outputs.sha256 }}
-      check_sha256: ${{ steps.stage.outputs.check_sha256 }}
+      notes_sha256: ${{ steps.notes.outputs.sha256 }}
     steps:
       - name: Stop unless the default branch is still at the tested commit
         shell: bash
@@ -74,6 +81,7 @@ jobs:
           echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
           echo "tarball=$NAME-$VERSION.tgz" >> "$GITHUB_OUTPUT"
       - name: Release notes from CHANGELOG
+        id: notes
         env:
           VERSION: ${{ steps.meta.outputs.version }}
         shell: bash
@@ -85,13 +93,8 @@ jobs:
             echo "CHANGELOG.md has no section headed ## $VERSION, so there are no release notes" >&2
             exit 1
           fi
-      - name: Install, check and test the tested commit
-        shell: bash
-        run: |
-          set -euo pipefail
-          npm ci --ignore-scripts
-          npm run typecheck
-          npm test
+          # Hashed before any dependency is installed.
+          echo "sha256=$(sha256sum release-pack/notes.md | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - name: Pack the release tarball once
         id: stage
         env:
@@ -99,23 +102,60 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          npm pack --pack-destination release-pack
+          npm ci --ignore-scripts
+          npm run build
+          # --ignore-scripts: the build above is what prepack would run.
+          npm pack --ignore-scripts --pack-destination release-pack
           test -f "release-pack/$TARBALL"
-          # The publish job runs this file with no checkout. The package.json beside it makes Node read it as a module.
-          cp dist/tools/release-check.js release-pack/release-check.js
-          printf '{"type":"module"}\n' > release-pack/package.json
+          node tools/release-check.ts --tarball "release-pack/$TARBALL" --pack-only
           echo "local sha512: $(openssl dgst -sha512 -binary "release-pack/$TARBALL" | base64 -w0)"
           echo "sha256=$(sha256sum "release-pack/$TARBALL" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-          echo "check_sha256=$(sha256sum release-pack/release-check.js | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-      - name: Hand the tarball and the release check to the next jobs
+      - name: Hand the tarball and the release notes to the next jobs
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-pack
           path: release-pack
           if-no-files-found: error
           retention-days: 7
-  publish:
+  test:
     needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-pack
+          path: ${{ runner.temp }}/release-pack
+      - name: Check, compare with the packed tarball and test the tested commit
+        env:
+          TARBALL: ${{ needs.build.outputs.tarball }}
+          PACKED: ${{ runner.temp }}/release-pack
+          OWN: ${{ runner.temp }}/own-pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+          npm run typecheck
+          npm run build
+          # What is tested is what is published: this build must pack the same files as the build job's tarball.
+          mkdir -p "$OWN/own" "$OWN/packed"
+          npm pack --ignore-scripts --pack-destination "$OWN"
+          tar -xzf "$OWN/$TARBALL" -C "$OWN/own"
+          tar -xzf "$PACKED/$TARBALL" -C "$OWN/packed"
+          diff -r "$OWN/packed" "$OWN/own"
+          npm test
+  publish:
+    needs: [build, test]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -151,18 +191,7 @@ jobs:
             echo "release-pack/$TARBALL has sha256 $ACTUAL, the build job packed $EXPECTED; nothing was published" >&2
             exit 1
           fi
-      - name: Check that release-check.js is the file the build job built
-        env:
-          EXPECTED: ${{ needs.build.outputs.check_sha256 }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          ACTUAL="$(sha256sum release-pack/release-check.js | cut -d' ' -f1)"
-          if [ -z "$EXPECTED" ] || [ "$ACTUAL" != "$EXPECTED" ]; then
-            echo "release-pack/release-check.js has sha256 $ACTUAL, the build job built $EXPECTED; nothing was published" >&2
-            exit 1
-          fi
-      - name: Publish to npm unless the registry already has this exact tarball
+      - name: Publish to npm unless the registry already has this version
         env:
           NAME: ${{ needs.build.outputs.name }}
           VERSION: ${{ needs.build.outputs.version }}
@@ -170,28 +199,60 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p registry
-          # Exit 0: the version exists and equals the local tarball. Exit 10: the version is missing.
-          # Anything else (mismatch, wrong integrity, registry or network error) stops the release.
-          set +e
-          node release-pack/release-check.js --tarball "release-pack/$TARBALL" --name "$NAME" --version "$VERSION" --save "registry/$TARBALL"
-          CHECK=$?
-          set -e
-          if [ "$CHECK" -eq 10 ]; then
+          # Only the status is read here. 200: the version exists, and the verify job decides whether it is this
+          # release. 404: publish. Anything else, or a failed request, stops the release.
+          STATUS="$(curl -sS -o /dev/null --max-time 60 -w '%{http_code}' "https://registry.npmjs.org/$NAME/$VERSION")"
+          if [ "$STATUS" = 404 ]; then
             # Authentication is OIDC trusted publishing only; no token is configured. The very first
             # version of a package is published by the maintainer, because a trusted publisher can only
             # be configured on an existing package.
             # --provenance makes a publish that cannot produce the attestation fail instead of going out without one.
-            npm publish "./release-pack/$TARBALL" --provenance --access public
-            # npm may answer 404 for a few minutes while it processes the new version (the 0.2.0 run
-            # failed on that). Only that delay and temporary registry statuses are waited out, at most
-            # 40 attempts 15 s apart, because 20 ran out on 0.2.19, 0.2.20, 0.2.68 and 0.2.75; a mismatch or any
-            # other error still stops the release at once.
-            node release-pack/release-check.js --tarball "release-pack/$TARBALL" --name "$NAME" --version "$VERSION" --save "registry/$TARBALL" --wait-for-publish --attempts 40 --interval-ms 15000
-          elif [ "$CHECK" -ne 0 ]; then
-            echo "release-check failed with exit $CHECK; not creating a tag or a release" >&2
+            npm publish "./release-pack/$TARBALL" --provenance --access public --ignore-scripts --registry https://registry.npmjs.org/
+          elif [ "$STATUS" = 200 ]; then
+            echo "$NAME@$VERSION is already on the registry; nothing is published"
+          else
+            echo "the registry answered HTTP $STATUS for $NAME@$VERSION; nothing was published" >&2
             exit 1
           fi
+  verify:
+    needs: [build, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-pack
+          path: release-pack
+      - name: Check the registry copy and its provenance
+        env:
+          NAME: ${{ needs.build.outputs.name }}
+          VERSION: ${{ needs.build.outputs.version }}
+          TARBALL: ${{ needs.build.outputs.tarball }}
+          EXPECTED: ${{ needs.build.outputs.sha256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ACTUAL="$(sha256sum "release-pack/$TARBALL" | cut -d' ' -f1)"
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "release-pack/$TARBALL has sha256 $ACTUAL, the build job packed $EXPECTED" >&2
+            exit 1
+          fi
+          mkdir -p registry
+          # npm may answer 404 for a few minutes while it processes the new version (the 0.2.0 run
+          # failed on that), and the attestation can show later than the version. Only that delay and
+          # temporary registry statuses are waited out, at most 40 attempts 15 s apart, because 20 ran
+          # out on 0.2.19, 0.2.20, 0.2.68 and 0.2.75; a mismatch or any other error stops the release at once.
+          node tools/release-check.ts --tarball "release-pack/$TARBALL" --name "$NAME" --version "$VERSION" --save "registry/$TARBALL" --commit "$RELEASE_SHA" --repository "https://github.com/$GITHUB_REPOSITORY" --wait-for-publish --attempts 40 --interval-ms 15000
           test -f "registry/$TARBALL"
           echo "registry sha512: $(openssl dgst -sha512 -binary "registry/$TARBALL" | base64 -w0)"
       - name: Hand the registry copy to the release job
@@ -202,7 +263,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   release:
-    needs: [build, publish]
+    needs: [build, verify]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -224,11 +285,18 @@ jobs:
           VERSION: ${{ needs.build.outputs.version }}
           TAG: ${{ needs.build.outputs.tag }}
           TARBALL: ${{ needs.build.outputs.tarball }}
+          TARBALL_SHA256: ${{ needs.build.outputs.sha256 }}
+          NOTES_SHA256: ${{ needs.build.outputs.notes_sha256 }}
         shell: bash
         run: |
           set -euo pipefail
           ASSET="registry/$TARBALL"
           test -f "$ASSET"
+          # The registry copy was byte-identical to the packed tarball, so it has the build job's hash.
+          if [ "$(sha256sum "$ASSET" | cut -d' ' -f1)" != "$TARBALL_SHA256" ] || [ "$(sha256sum release-pack/notes.md | cut -d' ' -f1)" != "$NOTES_SHA256" ]; then
+            echo "$ASSET or release-pack/notes.md is not the file the build job made; no release was created" >&2
+            exit 1
+          fi
           EXPECTED="$(openssl dgst -sha256 -binary "$ASSET" | base64 -w0)"
           if gh release view "$TAG" >/dev/null 2>&1; then
             # An existing release is accepted only when its tag points at this commit and its attached

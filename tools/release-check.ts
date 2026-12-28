@@ -2,14 +2,19 @@
 // to the GitHub release must be the same package. This tool compares a locally packed tarball with the
 // version on the registry and never treats a network or registry error as "the version is missing".
 //
-// Usage (from the repository root, after npm run build):
-//   node dist/tools/release-check.js --tarball <file.tgz> --name <pkg> --version <x.y.z> [--registry <url>] [--save <path>]
+// The release workflow runs this file with no install, through Node's type stripping, so it imports only
+// Node's own modules and uses only syntax that can be erased.
+//
+// Usage (from the repository root):
+//   node tools/release-check.ts --tarball <file.tgz> --name <pkg> --version <x.y.z> [--registry <url>] [--save <path>]
+//   [--commit <sha> --repository <https url>]: also require the registry's provenance attestation to name them.
 //   After npm publish: add --wait-for-publish [--attempts <n>] [--interval-ms <ms>] to wait out npm's processing
 //   delay (default 20 attempts 15 s apart, capped at 40 attempts and 10 minutes); see waitForRelease.
+//   node tools/release-check.ts --tarball <file.tgz> --pack-only: only look for sync conflict copies, no registry.
 // Exit codes:
 //   0   the version exists on the registry, its integrity matches and its content equals the local tarball
 //   10  the version does not exist on the registry (HTTP 404); the local tarball may be published
-//   1   mismatch, wrong integrity, or a registry or network error
+//   1   mismatch, wrong integrity or attestation, or a registry or network error
 // With --save, the registry tarball is written to <path> once verified, for use as the release asset.
 
 import crypto from 'node:crypto';
@@ -42,7 +47,19 @@ export interface RegistryVersion {
   tarball: string;
   integrity?: string;
   shasum?: string;
+  /** As the registry sends it; read and checked by verifyProvenance. */
+  attestations?: unknown;
 }
+
+/** What the provenance attestation of the release has to name. */
+export interface ProvenanceExpectation {
+  commit: string;
+  /** The repository address as the attestation writes it, https://github.com/<owner>/<name>. */
+  repository: string;
+}
+
+export const PROVENANCE_PREDICATE = 'https://slsa.dev/provenance/v1';
+export const PROVENANCE_WORKFLOW = '.github/workflows/release.yml';
 
 export interface TarEntry {
   name: string;
@@ -63,7 +80,7 @@ export const REQUEST_TIMEOUT_MS = 60 * 1000;
 export type FetchLike = (
   url: string,
   init?: { headers?: Record<string, string>; redirect?: 'error'; signal?: AbortSignal },
-) => Promise<{ status: number; arrayBuffer(): Promise<ArrayBuffer>; text(): Promise<string>; headers?: { get(name: string): string | null } }>;
+) => Promise<{ status: number; arrayBuffer(): Promise<ArrayBuffer>; text(): Promise<string>; headers?: { get(name: string): string | null }; body?: AsyncIterable<Uint8Array> | null }>;
 
 /** Throws when the response announces more than `limit` bytes. A response with no length header is checked after the read. */
 function checkAnnouncedSize(res: { headers?: { get(name: string): string | null } }, limit: number, what: string, url: string): void {
@@ -71,6 +88,32 @@ function checkAnnouncedSize(res: { headers?: { get(name: string): string | null 
   if (announced === null || announced === undefined) return;
   const n = Number(announced);
   if (Number.isFinite(n) && n > limit) throw new ReleaseCheckError(`${what} for ${url} announces ${n} bytes, more than the limit of ${limit}.`);
+}
+
+/**
+ * The body of a response, never more than `limit` bytes of it in memory. A compressed body is refused: the request asks
+ * for identity, fetch would decompress it anyway, and Content-Length then says nothing about the size read.
+ */
+async function readCapped(res: Awaited<ReturnType<FetchLike>>, limit: number, what: string, url: string, as: 'text' | 'bytes'): Promise<Buffer> {
+  const encoding = res.headers?.get('content-encoding')?.trim().toLowerCase();
+  if (encoding && encoding !== 'identity') throw new ReleaseCheckError(`${what} for ${url} has Content-Encoding ${encoding}; only identity is read.`);
+  checkAnnouncedSize(res, limit, what, url);
+  const tooLong = () => new ReleaseCheckError(`${what} for ${url} is longer than ${limit} bytes, more than the limit of ${limit}.`);
+  if (res.body) {
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    // Leaving the loop by the throw cancels the stream, so the rest is not downloaded.
+    for await (const chunk of res.body) {
+      total += chunk.byteLength;
+      if (total > limit) throw tooLong();
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks);
+  }
+  // A response with no stream (an empty body, or a stand-in for fetch) is read whole; text and tarball as before.
+  const whole = as === 'text' ? Buffer.from(await res.text(), 'utf8') : Buffer.from(await res.arrayBuffer());
+  if (whole.byteLength > limit) throw tooLong();
+  return whole;
 }
 
 export function sha512Integrity(buf: Buffer): string {
@@ -106,9 +149,13 @@ export function readTarball(gz: Buffer): TarEntry[] {
     const prefix = str(header.subarray(345, 500));
     if (prefix) name = `${prefix}/${name}`;
     const mode = octal(header.subarray(100, 108)) & 0o777;
-    const size = octal(header.subarray(124, 136));
+    // Octal digits only: parseInt would take a sign, and a negative size walks the reader backwards for ever.
+    const sizeField = str(header.subarray(124, 136)).trim();
+    if (!/^[0-7]*$/.test(sizeField)) throw new ReleaseCheckError(`The tarball has an entry whose size field is not octal: ${JSON.stringify(sizeField)}.`);
+    const size = parseInt(sizeField || '0', 8);
     const type = String.fromCharCode(header[156]!) || '0';
     const start = offset + 512;
+    if (start + size > tar.length) throw new ReleaseCheckError(`The tarball has an entry of ${size} bytes that ends past the end of the archive.`);
     const content = tar.subarray(start, start + size);
     offset = start + Math.ceil(size / 512) * 512;
     if (type === 'x') {
@@ -187,21 +234,18 @@ export async function fetchRegistryVersion(registry: string, name: string, versi
   try {
     // No redirect is followed, and the request asks for an uncompressed body with accept-encoding identity (F60 and F62
     // of the outside review of 2026-12-05): a redirect could take the request to another host after the host check, and
-    // a compressed body grew in memory before the length check read it. The answer's Content-Encoding is not tested
-    // here: the announced size is checked instead.
+    // a compressed body grew in memory before the length check read it. readCapped refuses one that comes anyway.
     res = await fetchFn(url, { headers: { accept: 'application/json', 'accept-encoding': 'identity' }, redirect: 'error', signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
   } catch (err) {
     throw new ReleaseCheckError(`Registry request failed for ${url}: ${(err as Error).message}`);
   }
   if (res.status === 404) return null;
   if (res.status !== 200) throw new ReleaseCheckError(`Registry returned HTTP ${res.status} for ${url}; not treating this as a missing version.`, res.status);
-  checkAnnouncedSize(res, MAX_RECORD_BYTES, 'Registry response', url);
   let parsed: unknown;
   try {
-    const body = await res.text();
-    if (Buffer.byteLength(body, 'utf8') > MAX_RECORD_BYTES) throw new Error(`the response is longer than ${MAX_RECORD_BYTES} bytes`);
-    parsed = JSON.parse(body);
+    parsed = JSON.parse((await readCapped(res, MAX_RECORD_BYTES, 'Registry response', url, 'text')).toString('utf8'));
   } catch (err) {
+    if (err instanceof ReleaseCheckError) throw err;
     throw new ReleaseCheckError(`Registry response for ${url} is not JSON: ${(err as Error).message}`);
   }
   // The registry is an outside source: a null, an array or a field of the wrong type is a clear error and not a TypeError.
@@ -237,10 +281,7 @@ export async function downloadVerified(dist: RegistryVersion, fetchFn: FetchLike
     throw new ReleaseCheckError(`Tarball download failed for ${dist.tarball}: ${(err as Error).message}`);
   }
   if (res.status !== 200) throw new ReleaseCheckError(`Tarball download returned HTTP ${res.status} for ${dist.tarball}.`, res.status);
-  checkAnnouncedSize(res, MAX_DOWNLOAD_BYTES, 'Tarball download', dist.tarball);
-  const body = await res.arrayBuffer();
-  if (body.byteLength > MAX_DOWNLOAD_BYTES) throw new ReleaseCheckError(`Tarball download for ${dist.tarball} is ${body.byteLength} bytes, more than the limit of ${MAX_DOWNLOAD_BYTES}.`);
-  const buf = Buffer.from(body);
+  const buf = await readCapped(res, MAX_DOWNLOAD_BYTES, 'Tarball download', dist.tarball, 'bytes');
   if (!dist.integrity && !dist.shasum) throw new ReleaseCheckError('Registry record has neither dist.integrity nor dist.shasum; cannot verify the tarball.');
   if (dist.integrity) {
     if (!dist.integrity.startsWith('sha512-')) throw new ReleaseCheckError(`Unsupported integrity algorithm in ${dist.integrity.split('-')[0]}; expected sha512.`);
@@ -251,13 +292,66 @@ export async function downloadVerified(dist: RegistryVersion, fetchFn: FetchLike
   return buf;
 }
 
+/**
+ * Requires the registry's SLSA provenance of this version to name this tarball, this commit, this repository and the
+ * release workflow. Without it, a version found on the registry with the same content could have been published by hand
+ * or from an earlier commit, and the release would tag a commit the package does not name. npm can show a version before
+ * its attestation, so a missing one is reported as 404, which waitForRelease waits out. The signature of the bundle is
+ * not verified here; `npm audit signatures` does that.
+ */
+export async function verifyProvenance(dist: RegistryVersion, tarball: Buffer, expected: ProvenanceExpectation, registry: string, fetchFn: FetchLike): Promise<void> {
+  const address = (dist.attestations as { url?: unknown } | null | undefined)?.url;
+  if (typeof address !== 'string') throw new ReleaseCheckError(`The registry record of ${dist.tarball} has no provenance attestation.`, 404);
+  let url: URL;
+  try {
+    url = new URL(address);
+  } catch {
+    throw new ReleaseCheckError(`The attestation address ${address} is not an address.`);
+  }
+  if (url.protocol !== 'https:' || url.host !== new URL(registry).host) throw new ReleaseCheckError(`The attestation address ${address} is not an https address on the registry; it is not downloaded.`);
+  let res: Awaited<ReturnType<FetchLike>>;
+  try {
+    res = await fetchFn(address, { headers: { accept: 'application/json', 'accept-encoding': 'identity' }, redirect: 'error', signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+  } catch (err) {
+    throw new ReleaseCheckError(`Attestation request failed for ${address}: ${(err as Error).message}`);
+  }
+  if (res.status !== 200) throw new ReleaseCheckError(`Attestation request returned HTTP ${res.status} for ${address}, so there is no provenance attestation to read.`, res.status);
+  const body = await readCapped(res, MAX_RECORD_BYTES, 'Attestation', address, 'text');
+  type Statement = {
+    predicateType?: unknown;
+    subject?: Array<{ digest?: { sha512?: unknown } }>;
+    predicate?: { buildDefinition?: { externalParameters?: { workflow?: { repository?: unknown; path?: unknown } }; resolvedDependencies?: Array<{ digest?: { gitCommit?: unknown } }> } };
+  };
+  let statements: Statement[];
+  try {
+    const all = (JSON.parse(body.toString('utf8')) as { attestations: Array<{ predicateType?: unknown; bundle?: { dsseEnvelope?: { payload?: unknown } } }> }).attestations;
+    statements = all.filter((a) => a.predicateType === PROVENANCE_PREDICATE).map((a) => JSON.parse(Buffer.from(String(a.bundle?.dsseEnvelope?.payload), 'base64').toString('utf8')) as Statement);
+  } catch (err) {
+    throw new ReleaseCheckError(`The attestation at ${address} cannot be read: ${(err as Error).message}`);
+  }
+  if (statements.length === 0) throw new ReleaseCheckError(`The attestation at ${address} holds no provenance attestation.`, 404);
+  const sha512 = crypto.createHash('sha512').update(tarball).digest('hex');
+  for (const s of statements) {
+    const build = s?.predicate?.buildDefinition;
+    const workflow = build?.externalParameters?.workflow;
+    const commits = Array.isArray(build?.resolvedDependencies) ? build.resolvedDependencies.map((d) => d?.digest?.gitCommit).filter((c) => c !== undefined) : [];
+    const wrong: string[] = [];
+    if (s?.predicateType !== PROVENANCE_PREDICATE) wrong.push('the statement is not SLSA provenance v1');
+    if (!Array.isArray(s?.subject) || !s.subject.some((x) => x?.digest?.sha512 === sha512)) wrong.push('its subject is not this tarball');
+    if (commits.length === 0 || !commits.every((c) => c === expected.commit)) wrong.push(`it names commit ${commits.join(', ') || 'none'}, not ${expected.commit}`);
+    if (workflow?.repository !== expected.repository) wrong.push(`it names repository ${String(workflow?.repository)}, not ${expected.repository}`);
+    if (workflow?.path !== PROVENANCE_WORKFLOW) wrong.push(`it names workflow ${String(workflow?.path)}, not ${PROVENANCE_WORKFLOW}`);
+    if (wrong.length > 0) throw new ReleaseCheckError(`The provenance attestation at ${address} does not describe this release: ${wrong.join('; ')}.`);
+  }
+}
+
 export interface CheckResult {
   code: 0 | 10 | 1;
   message: string;
   registryTarball?: Buffer;
 }
 
-export async function checkRelease(opts: { tarball: Buffer; name: string; version: string; registry: string; fetchFn: FetchLike }): Promise<CheckResult> {
+export async function checkRelease(opts: { tarball: Buffer; name: string; version: string; registry: string; fetchFn: FetchLike; provenance?: ProvenanceExpectation }): Promise<CheckResult> {
   // Before any registry request: a tarball with a conflict copy must not be published or compared (G-29).
   const conflicts = findConflictCopies(readTarball(opts.tarball));
   if (conflicts.length > 0) {
@@ -271,7 +365,12 @@ export async function checkRelease(opts: { tarball: Buffer; name: string; versio
     return { code: EXIT_MISMATCH, message: `${opts.name}@${opts.version} on the registry differs from the local tarball:\n  ${diffs.join('\n  ')}` };
   }
   // compareTarballs returned no difference, which only byte-identical archives do.
-  return { code: EXIT_VERIFIED, message: `${opts.name}@${opts.version} verified: registry integrity ${dist.integrity ?? dist.shasum} matches and the tarball is byte-identical to the local one.`, registryTarball: remote };
+  let attested = '';
+  if (opts.provenance) {
+    await verifyProvenance(dist, remote, opts.provenance, opts.registry, opts.fetchFn);
+    attested = ` The provenance attestation names commit ${opts.provenance.commit}.`;
+  }
+  return { code: EXIT_VERIFIED, message: `${opts.name}@${opts.version} verified: registry integrity ${dist.integrity ?? dist.shasum} matches and the tarball is byte-identical to the local one.${attested}`, registryTarball: remote };
 }
 
 export type SleepFn = (ms: number) => Promise<void>;
@@ -281,13 +380,14 @@ const realSleep: SleepFn = (ms) => new Promise((resolve) => setTimeout(resolve, 
 /**
  * The check after `npm publish`. npm can accept a version and still answer 404 for a few minutes while it
  * processes it ("Your package is being processed and may take a few minutes to become available"), and
- * the 0.2.0 release failed on exactly that. This retries only a missing version and the temporary
- * statuses in TEMPORARY_STATUSES, at most `attempts` times with `intervalMs` between them, both capped.
+ * the 0.2.0 release failed on exactly that. This retries only a missing version, a missing attestation
+ * and the temporary statuses in TEMPORARY_STATUSES, at most `attempts` times with `intervalMs` between them,
+ * both capped.
  * A content mismatch, a wrong integrity or shasum, any other HTTP status, a response that is not JSON and
  * a failed network request end the wait at once, as they would without it. A version that never appears
  * ends as EXIT_MISMATCH with its own message, so the release stops instead of looking skipped.
  */
-export async function waitForRelease(opts: { tarball: Buffer; name: string; version: string; registry: string; fetchFn: FetchLike; attempts: number; intervalMs: number; sleep?: SleepFn }): Promise<CheckResult & { attempts: number }> {
+export async function waitForRelease(opts: { tarball: Buffer; name: string; version: string; registry: string; fetchFn: FetchLike; provenance?: ProvenanceExpectation; attempts: number; intervalMs: number; sleep?: SleepFn }): Promise<CheckResult & { attempts: number }> {
   if (!Number.isInteger(opts.attempts) || opts.attempts < 1 || opts.attempts > MAX_WAIT_ATTEMPTS) throw new ReleaseCheckError(`--attempts must be an integer from 1 to ${MAX_WAIT_ATTEMPTS} (got ${opts.attempts}).`);
   if (!Number.isInteger(opts.intervalMs) || opts.intervalMs < 0 || opts.intervalMs * (opts.attempts - 1) > MAX_WAIT_TOTAL_MS) throw new ReleaseCheckError(`--interval-ms times the attempts may not exceed ${MAX_WAIT_TOTAL_MS} ms of waiting (got ${opts.intervalMs} ms for ${opts.attempts} attempts).`);
   const sleep = opts.sleep ?? realSleep;
@@ -318,15 +418,27 @@ export async function main(argv: string[], fetchFn: FetchLike = fetch as unknown
   const registry = arg(argv, '--registry') ?? 'https://registry.npmjs.org';
   const save = arg(argv, '--save');
   const wait = argv.includes('--wait-for-publish');
-  if (!tarballPath || !name || !version) {
-    process.stderr.write('Usage: release-check --tarball <file.tgz> --name <pkg> --version <x.y.z> [--registry <url>] [--save <path>] [--wait-for-publish [--attempts <n>] [--interval-ms <ms>]]\n');
+  const packOnly = argv.includes('--pack-only');
+  const attest = argv.includes('--commit') || argv.includes('--repository');
+  const commit = arg(argv, '--commit') ?? '';
+  const repository = arg(argv, '--repository') ?? '';
+  // An empty or partial expectation must not turn the attestation check off without saying so.
+  const badExpectation = attest && !(/^[0-9a-f]{40}$/.test(commit) && /^https:\/\/github\.com\/[^/]+\/[^/]+$/.test(repository));
+  if (!tarballPath || badExpectation || (!packOnly && (!name || !version))) {
+    process.stderr.write('Usage: release-check --tarball <file.tgz> (--pack-only | --name <pkg> --version <x.y.z> [--registry <url>] [--save <path>] [--commit <sha> --repository <https url>] [--wait-for-publish [--attempts <n>] [--interval-ms <ms>]])\n');
     return EXIT_MISMATCH;
   }
   try {
     const tarball = fs.readFileSync(tarballPath);
+    if (packOnly) {
+      const conflicts = findConflictCopies(readTarball(tarball));
+      process.stdout.write(conflicts.length === 0 ? 'No sync conflict copy in the tarball.\n' : `The tarball holds sync conflict copies:\n  ${conflicts.join('\n  ')}\n`);
+      return conflicts.length === 0 ? EXIT_VERIFIED : EXIT_MISMATCH;
+    }
+    const opts = { tarball, name: name!, version: version!, registry, fetchFn, ...(attest ? { provenance: { commit, repository } } : {}) };
     const result = wait
-      ? await waitForRelease({ tarball, name, version, registry, fetchFn, sleep, attempts: Number(arg(argv, '--attempts') ?? '20'), intervalMs: Number(arg(argv, '--interval-ms') ?? '15000') })
-      : await checkRelease({ tarball, name, version, registry, fetchFn });
+      ? await waitForRelease({ ...opts, sleep, attempts: Number(arg(argv, '--attempts') ?? '20'), intervalMs: Number(arg(argv, '--interval-ms') ?? '15000') })
+      : await checkRelease(opts);
     process.stdout.write(`${result.message}\n`);
     if (result.code === EXIT_VERIFIED && save && result.registryTarball) {
       fs.writeFileSync(save, result.registryTarball);
@@ -339,7 +451,7 @@ export async function main(argv: string[], fetchFn: FetchLike = fetch as unknown
   }
 }
 
-if (process.argv[1] && /release-check\.js$/.test(process.argv[1])) {
+if (process.argv[1] && /release-check\.[jt]s$/.test(process.argv[1])) {
   main(process.argv.slice(2)).then((code) => {
     process.exitCode = code;
   });

@@ -2,6 +2,50 @@
 
 Each section is the change list of one release. The release workflow uses the section of the released version as the GitHub release notes and stops the release when that section is missing.
 
+## 0.3.1 (2026-12-28)
+
+This version answers the rest of the outside security audit of December 2026. It reads links, character encodings and the `Content-Type` header closer to how a browser reads them, so some pairs that passed with 0.3.0 now give a finding. There are no new finding codes, and the command line options and the report format stay the same.
+
+Links:
+
+- Two links of one block that change places while the words stay the same are two `LINK_TARGET_CHANGED` errors. Before, a comma, a full stop or a capital letter that moved from one link text to the other hid the change.
+- An empty target, such as `[Verify]()`, now follows the `<base href>` of the page, as it does in a browser. Before, such a link was equal on both sides wherever the page sent it. When the page and the Markdown have different addresses, two empty targets lead to two places and are `LINK_TARGET_CHANGED`, as two `#top` targets already were.
+- A relative `<base href>`, such as `/other/`, is also read when the address of the page is not known. Before, the tool skipped it without saying so. The same target `guide` on both sides then gives `LINK_UNVERIFIED` under `<base href="/">`, where the two meet for a page at the root of the site, and `LINK_TARGET_CHANGED` under `<base href="docs/">`, where they never do.
+- When a caller gives the base of the HTML and not the base of the Markdown, a link that the page's own `<base href>` moves is `LINK_UNVERIFIED`.
+- `https:/host/x` and `https:host/x` are no longer read as `https://host/x` when no base is known.
+- Without a base, two different targets that hold only a query, such as `?plan=a` and `?plan=b`, or only a fragment give the error `LINK_TARGET_CHANGED`. Before, they gave the warning `LINK_UNVERIFIED`. The same holds for `//host:443/x` against `http://host/x`. `//host:80/x` against `http://host/x` is now the warning `LINK_UNVERIFIED`.
+- When the base is known, a pair in which a URL parser accepts one address and rejects the other is an error and not a warning.
+- In a table with merged cells, a changed sign or decimal mark in a link text is `TEXT_CHANGED`. It was `TEXT_MINOR_CHANGED`.
+
+Encodings and types:
+
+- The encoding that an HTML page declares is found as the HTML standard says. Before, a `<meta charset>` inside an attribute of another tag, or one with odd white space or an open quote, could give the tool another encoding than a browser uses. An XML declaration is read too.
+- All lines and values of the `Content-Type` header count, and the last one that names a type wins, as in a browser. Before, the first one did, so a response with the types `text/markdown` and `text/html` passed as Markdown. By the same rule `text/plain, text/markdown` now passes the delivery check.
+- A page with no `Content-Type` is read by its own encoding declaration. Before, it was read as UTF-8.
+- An encoding that browsers replace, such as `iso-2022-kr`, leaves no text to compare.
+- An HTML page in place of the Markdown is now also found behind a character reference to white space, such as `&#x20;`.
+
+Masking:
+
+- [docs/masking.md](https://github.com/turva-dev/markdown-parity-check/blob/main/docs/masking.md) is short now. It has examples of what is masked and what is shown, and a test runs each of them. The masking covers the ordinary ways to write an address. An address that somebody builds on purpose to get past it can be shown.
+- A password is also masked when a line of a quotation, an emphasis or a tag splits the address in the Markdown source.
+- When an address without a scheme and another address are in one word, as in `["example.com/a","https://site.example/cb#secret"]`, the second one is masked as an address of its own.
+- The fragment of `example.com?flag#access_token=...` is masked.
+- A finding that a caller adds to the findings of a report is masked, and so is what the exported `deliveryFindings` returns.
+- The error about a scheme that is not fetched no longer names the scheme of an address that holds an `@`, because it can be a user name.
+
+Network and speed:
+
+- Teredo addresses, `2001::/32`, are refused. Before, one was allowed when the client address inside it was public.
+- The exported `isPublicIPv4` and `isPublicIPv6` refuse an IPv4 number with a leading zero, such as `0177.0.0.1`. `isPublicAddress`, which the tool itself uses, already did.
+- A page of slashes and semicolons after a line break, and a page with hundreds of blocks that link to one very long address, no longer take seconds.
+
+The release workflow:
+
+- The job that may publish runs no code of the repository or of its dependencies. The package is packed before the tests run, and the tests run in a job of their own.
+- Before the GitHub release is made, the provenance attestation on npm must name the package file, the tested commit, the repository and the workflow.
+- A run of a fork no longer takes the place of a waiting release.
+
 ## 0.3.0 (2026-12-27)
 
 The page and its Markdown are now read by one HTML parser that follows the HTML standard. This can change a result. Some pairs that passed with 0.2.77 fail, because the new parser finds a difference that a browser shows and the old one missed, and some pairs that failed now pass. No finding code is new, and the command line options and the report format stay the same. `MARKDOWN_RAW_HTML_SKIPPED` is no longer given, because every raw HTML block is compared.

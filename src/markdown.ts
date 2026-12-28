@@ -60,7 +60,17 @@ function isMaskedAutolink(ctx: MaskSource, node: { position?: Nodes['position'] 
   // its own, and so is the tail "ss@host" read as an e-mail address. The same holds for the "secret@host.example"
   // that GFM reads out of user:secret@host.example/path, which has no scheme separator (0.2.40).
   const at = node.position?.start.offset;
-  if (at === undefined || ctx.source[at] === '[' || ctx.source[at] === '<') return false;
+  return at !== undefined && isLiteralAutolink(ctx, node) && isHiddenAt(ctx, at);
+}
+
+/** One that GFM found only in the text of the tree has no position. Every link that the Markdown writes out has one. */
+function isLiteralAutolink(ctx: MaskSource, node: { position?: Nodes['position'] }): boolean {
+  const at = node.position?.start.offset;
+  return at === undefined || (ctx.source[at] !== '[' && ctx.source[at] !== '<');
+}
+
+/** Whether a position of a text lies in a part of an address that a report hides. */
+function isHiddenAt(ctx: MaskSource, at: number): boolean {
   if (insideHiddenUrlPart(ctx.source, at)) return true;
   if (ctx.source.includes('//')) {
     ctx.userinfo ??= userinfoSpansOf(ctx.source);
@@ -483,6 +493,11 @@ export function extractMarkdown(source: string, options: MarkdownExtractOptions 
   const maskSource: MaskSource = { source: fm.text };
   const hooks: RenderHooks = {
     isMasked: (node) => isMaskedAutolink(maskSource, node),
+    isLiteral: (node) => isLiteralAutolink(maskSource, node),
+  };
+  const hiddenIn = (text: string) => {
+    const own: MaskSource = { source: text };
+    return (at: number) => isHiddenAt(own, at);
   };
   let rendered: Rendered;
   try {
@@ -491,7 +506,7 @@ export function extractMarkdown(source: string, options: MarkdownExtractOptions 
     if (err instanceof TableFillStop) throw new MarkdownExtractError(err.message);
     throw err;
   }
-  const read = extractHtml(rendered.html, { rendered, baseUrl: options.baseUrl, baseMasked: options.baseMasked, shownBase: options.shownBase, maxDepth });
+  const read = extractHtml(rendered.html, { rendered, hiddenIn, baseUrl: options.baseUrl, baseMasked: options.baseMasked, shownBase: options.shownBase, maxDepth });
   // Footnotes are not compared: an HTML page renders them as a numbered list with back links, which would not
   // read as the Markdown definitions. Up to 0.2.12 a definition was dropped without a trace, so a footnote added
   // to the Markdown passed strict mode (found by an outside review 2026-09-26). It is a warning with its text. One inside

@@ -46,6 +46,8 @@ export interface Rendered {
   linkTargets: ReadonlyMap<number, string>;
   /** The start offsets of the links whose text and target a report masks (Link.masked). */
   maskedLinks: ReadonlySet<number>;
+  /** The start offsets of the literal autolinks: the addresses that GFM links in running text. */
+  literalLinks: ReadonlySet<number>;
   /** The start offsets of elements that do not count as a level of nesting: the <code> of a code block, which is one node
    * in the Markdown and two elements in the HTML. */
   uncounted: ReadonlySet<number>;
@@ -58,6 +60,8 @@ export interface Rendered {
 export interface RenderHooks {
   /** Whether a report masks the link (a literal autolink that GFM found inside a hidden part of an address). */
   isMasked(node: object): boolean;
+  /** Whether the link is a literal autolink. */
+  isLiteral?(node: object): boolean;
 }
 
 /** The Markdown leaves out more table cells than the limit. */
@@ -96,6 +100,7 @@ export function renderMarkdown(tree: Root, definitions: ReadonlyMap<string, { ur
   const raws: RawBlock[] = [];
   const linkTargets = new Map<number, string>();
   const maskedLinks = new Set<number>();
+  const literalLinks = new Set<number>();
   const footnotes = new Map<number, Footnote>();
   let filledCells = 0;
   const uncounted = new Set<number>();
@@ -116,6 +121,7 @@ export function renderMarkdown(tree: Root, definitions: ReadonlyMap<string, { ur
 
   const link = (node: Parent & Nodes, url: string): void => {
     if (hooks.isMasked(node)) maskedLinks.add(length);
+    if (hooks.isLiteral?.(node)) literalLinks.add(length);
     linkTargets.set(length, url);
     write('<a href="">');
     phrasing(node.children as PhrasingContent[]);
@@ -279,5 +285,5 @@ export function renderMarkdown(tree: Root, definitions: ReadonlyMap<string, { ur
   };
 
   for (const node of tree.children) flow(node);
-  return { html: parts.join(''), stretches, raws, linkTargets, maskedLinks, uncounted, footnotes, shownFootnotes: new Set() };
+  return { html: parts.join(''), stretches, raws, linkTargets, maskedLinks, literalLinks, uncounted, footnotes, shownFootnotes: new Set() };
 }

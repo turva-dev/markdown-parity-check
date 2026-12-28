@@ -7,7 +7,7 @@ import type { RawBlock, Rendered } from './render.js';
 import { selectAll } from 'css-select';
 import { Comment, Element, Text, type AnyNode, type ChildNode, type Document, type ParentNode } from 'domhandler';
 import type { Block, Extraction, ExtractionIssue, Link, ListInfo } from './model.js';
-import { excerpt, extractNumbers, LinkTotalError, looseNormalize, markBaseMaskedLinks, maskEnteredValue, MAX_LINK_TARGET_TOTAL, normalizeCode, redactText, resolveHref, shownField, shownNormalize, stripControlChars, strictNormalize } from './normalize.js';
+import { excerpt, extractNumbers, LinkTotalError, looseNormalize, markBaseMaskedLinks, maskEnteredValue, MAX_LINK_TARGET_TOTAL, normalizeCode, redactText, referenceThrough, relativeHrefRelation, resolveHref, shownField, shownNormalize, stripControlChars, strictNormalize } from './normalize.js';
 
 export interface HtmlExtractOptions {
   /** Opt-in component semantics. The default keeps generic HTML visibility rules. */
@@ -26,6 +26,8 @@ export interface HtmlExtractOptions {
    * render.ts wrote for a Markdown document. Its body is the content whatever it holds, a header or footer directly under
    * it is content and not page chrome, and lines and masked links are those of the Markdown. */
   rendered?: Rendered;
+  /** For rendered Markdown: given the text of a block, whether a report hides the part of an address that a position lies in. */
+  hiddenIn?: (text: string) => (at: number) => boolean;
 }
 
 export class HtmlExtractError extends Error {
@@ -134,6 +136,11 @@ interface Ctx {
   issues: ExtractionIssue[];
   /** The Markdown that `source` was rendered from, when it was (HtmlExtractOptions.rendered). */
   rendered: Rendered | null;
+  hiddenIn: HtmlExtractOptions['hiddenIn'];
+  /** The page's own <base href> as it is written, when it is relative and no base URL is known (Link.baseRef). */
+  relativeBase: string | null;
+  /** Every written target read through relativeBase, so each is worked out once. */
+  baseRefs: Map<string, string | null>;
   /** The resolved form of each link target, so a target that thousands of links repeat is resolved once (0.3.0). */
   resolved: Map<string, string | null>;
   /** Whether an element holds a block, computed once per element (holdsBlock). */
@@ -365,10 +372,21 @@ interface InlineRun {
   text: string;
   links: Link[];
   firstNode: AnyNode | null;
+  /** The literal autolinks of the Markdown in the run, each with the place in `text` where it starts (maskRunLinks). */
+  literals: Array<{ link: Link; at: number }>;
 }
 
 function newRun(): InlineRun {
-  return { text: '', links: [], firstNode: null };
+  return { text: '', links: [], firstNode: null, literals: [] };
+}
+
+/** Masks the literal autolinks that stand in a hidden part of an address in the text of their block (0.3.1). markdown.ts
+ * reads the source first, but there a line of a quotation, an emphasis or a tag can cut "https://user:" from the
+ * "secret@host.example" behind it, while the text of the block shows them as one address. */
+function maskRunLinks(ctx: Ctx, run: InlineRun): void {
+  if (run.literals.length === 0 || ctx.hiddenIn === undefined) return;
+  const hidden = ctx.hiddenIn(run.text);
+  for (const { link, at } of run.literals) if (link.masked !== true && hidden(at)) link.masked = true;
 }
 
 /** Collects inline text of a node, recording links. Block-level descendants are treated as inline here. */
@@ -409,6 +427,8 @@ function inlineText(ctx: Ctx, node: ChildNode, run: InlineRun): void {
     for (const child of node.children) inlineText(ctx, child, inner);
     const link = makeLink(ctx, inner.text, hrefOf(ctx, node));
     if (node.startIndex !== null && ctx.rendered?.maskedLinks.has(node.startIndex)) link.masked = true;
+    if (node.startIndex !== null && ctx.rendered?.literalLinks.has(node.startIndex)) run.literals.push({ link, at: run.text.length });
+    for (const l of inner.literals) run.literals.push({ link: l.link, at: run.text.length + l.at });
     run.links.push(link);
     for (const l of inner.links) run.links.push(l);
     run.text += inner.text;
@@ -444,8 +464,21 @@ function countLink(ctx: Ctx, textLength: number, rawHref: string, target: string
 
 function makeLink(ctx: Ctx, text: string, rawHref: string): Link {
   const target = resolved(ctx, rawHref);
-  countLink(ctx, text.length, rawHref, target);
-  return { text: strictNormalize(text), ...shownField(text), rawHref, resolved: target };
+  const through = baseRefOf(ctx, rawHref, target);
+  countLink(ctx, text.length, rawHref, target ?? through.baseRef ?? null);
+  return { text: strictNormalize(text), ...shownField(text), rawHref, resolved: target, ...through };
+}
+
+/** Link.baseRef for a target that was not resolved, as an object to spread into the link: {} when the page declares no
+ * relative <base href> or when it changes nothing for this target. */
+function baseRefOf(ctx: Ctx, rawHref: string, target: string | null): { baseRef?: string | null } {
+  if (ctx.relativeBase === null || target !== null) return {};
+  let ref = ctx.baseRefs.get(rawHref);
+  if (ref === undefined) {
+    ref = referenceThrough(ctx.relativeBase, rawHref);
+    ctx.baseRefs.set(rawHref, ref);
+  }
+  return ref !== null && relativeHrefRelation(ref, rawHref) === 'same' ? {} : { baseRef: ref };
 }
 
 function pushBlock(ctx: Ctx, partial: Omit<Block, 'loose' | 'numbers' | 'location'>, node: AnyNode, pathEl: Element): void {
@@ -465,6 +498,7 @@ function flushRun(ctx: Ctx, run: InlineRun, container: Element, type: 'paragraph
   const text = strictNormalize(run.text);
   if (text === '') return;
   const node = run.firstNode ?? container;
+  maskRunLinks(ctx, run);
   pushBlock(ctx, { type, text, ...shownField(run.text), links: run.links, ...(type === 'listItem' && list ? { list } : {}) }, node, container);
 }
 
@@ -524,11 +558,12 @@ function walkBlockAnchor(ctx: Ctx, a: Element): void {
   walk(ctx, a);
   const rawHref = hrefOf(ctx, a);
   const target = resolved(ctx, rawHref);
+  const through = baseRefOf(ctx, rawHref, target);
   const masked = a.startIndex !== null && ctx.rendered?.maskedLinks.has(a.startIndex) === true;
   for (let i = start; i < ctx.blocks.length; i++) {
     const block = ctx.blocks[i]!;
-    countLink(ctx, block.text.length, rawHref, target);
-    block.links.unshift({ text: strictNormalize(block.text), ...(block.shown !== undefined ? { shown: block.shown } : {}), rawHref, resolved: target, ...(masked ? { masked } : {}) });
+    countLink(ctx, block.text.length, rawHref, target ?? through.baseRef ?? null);
+    block.links.unshift({ text: strictNormalize(block.text), ...(block.shown !== undefined ? { shown: block.shown } : {}), rawHref, resolved: target, ...through, ...(masked ? { masked } : {}) });
   }
 }
 
@@ -570,6 +605,7 @@ function handleBlock(ctx: Ctx, el: Element): void {
     const run = newRun();
     for (const c of el.children) inlineText(ctx, c, run);
     const text = strictNormalize(run.text);
+    maskRunLinks(ctx, run);
     if (text !== '') pushBlock(ctx, { type: 'heading', text, ...shownField(run.text), depth: Number(m[1]), links: run.links }, el, el);
     return;
   }
@@ -944,6 +980,7 @@ function handleTable(ctx: Ctx, table: Element): void {
       if (cell instanceof Element && (cell.name === 'td' || cell.name === 'th') && !isSkipped(cell, ctx.root, ctx.profile)) {
         const run = newRun();
         for (const c of cell.children) inlineText(ctx, c, run);
+        maskRunLinks(ctx, run);
         row.push(strictNormalize(run.text));
         const shownCell = shownNormalize(run.text);
         if (shownCell !== undefined) anyShown = true;
@@ -1144,15 +1181,19 @@ export function extractHtml(source: string, options: HtmlExtractOptions = {}): E
   const baseEl = (selectAll('base[href]', doc.children) as AnyNode[]).find((n): n is Element => n instanceof Element && !FOREIGN_NODES.has(n)
     && ancestor(n, (p) => p.name === 'template' && !FOREIGN_NODES.has(p)) === null) ?? null;
   let base: string | null = options.baseUrl ?? null;
-  // The page declares a base that the caller did not give (0.2.47): the Markdown side cannot know it.
+  // The page declares a base of its own (0.2.47): the Markdown side cannot know it.
   let declaredBase = false;
+  // Its <base href> is relative and there is no address to resolve it against: a target is then read through it as far as
+  // that can be told without the address (0.3.1; up to 0.3.0 such a base was passed over in silence).
+  let relativeBase: string | null = null;
   if (baseEl instanceof Element && baseEl.attribs['href']) {
-    const resolved = resolveHref(baseEl.attribs['href'], base);
+    const written = baseEl.attribs['href'];
+    const resolved = resolveHref(written, base);
     // A browser passes over a base whose scheme is data or javascript and uses the address of the page (0.3.0).
     if (resolved && !UNUSED_BASE.test(resolved)) {
-      declaredBase = base === null;
+      declaredBase = true;
       base = resolved;
-    }
+    } else if (resolved === null && base === null && URL.canParse(written, 'https://base.invalid/')) relativeBase = written;
   }
   if (rendered !== null) reportShownEndTags(doc, rendered, issues);
   const { root, strategy, confidence } = renderedBody === null ? pickRoot(doc, options.selector, notes, issues) : { root: renderedBody, strategy: 'markdown', confidence: 'high' as const };
@@ -1166,7 +1207,7 @@ export function extractHtml(source: string, options: HtmlExtractOptions = {}): E
     if (c === 10 || (c === 13 && source.charCodeAt(i + 1) !== 10)) lineStarts.push(i + 1);
   }
   if (profile === 'starlight') notes.push('Starlight profile: all associated tab panels are compared, including inactive panels. Expressive Code line boundaries and aside titles are retained.');
-  const ctx: Ctx = { profile, base, source, lineStarts, blocks: [], notes, root, listBase: 0, ordinals: new Map(), segments: new Map(), paths: new Map(), issues, rendered, resolved: new Map(), holds: new Map(), linkChars: 0 };
+  const ctx: Ctx = { profile, base, source, lineStarts, blocks: [], notes, root, listBase: 0, ordinals: new Map(), segments: new Map(), paths: new Map(), issues, rendered, hiddenIn: options.hiddenIn, relativeBase, baseRefs: new Map(), resolved: new Map(), holds: new Map(), linkChars: 0 };
   // A selector that picks a heading, list item, table or pre keeps that block type, so the root goes
   // through handleBlock. Every other root is read as a container, a list included. Since 0.2.51 (F30 of the outside
   // review of 2026-12-05) handleBlock's list branch is the container walk as well, so a root list and a nested list
@@ -1174,10 +1215,17 @@ export function extractHtml(source: string, options: HtmlExtractOptions = {}): E
   if (rendered === null && (HEADING_RE.test(root.name) || root.name === 'li' || root.name === 'table' || root.name === 'pre' || (profile === 'starlight' && root.name === 'starlight-tabs'))) handleBlock(ctx, root);
   // A body or html tag in raw HTML gives its attributes to the page, so a hidden one hides the whole document (0.3.0).
   else if (renderedBody === null || !hiddenInPage(renderedBody)) walk(ctx, root);
-  // A relative link that only the page's own <base href> resolved is marked, because the comparison cannot tell where
-  // the same text points on the other side (compare.ts, 0.2.47).
+  // A link that the page's own <base href> sends to another address than the caller's base does is marked, because the
+  // comparison cannot tell where the same text points on a side that has no base (compare.ts, 0.2.47). Up to 0.3.0 it was
+  // marked only when the caller gave no base for this side.
   if (declaredBase) {
-    for (const b of ctx.blocks) for (const l of b.links) if (l.resolved !== null && resolveHref(l.rawHref, null) === null) l.viaDeclaredBase = true;
+    const without = new Map<string, string | null>();
+    for (const b of ctx.blocks) {
+      for (const l of b.links) {
+        if (!without.has(l.rawHref)) without.set(l.rawHref, resolveHref(l.rawHref, options.baseUrl ?? null));
+        if (l.resolved !== null && l.resolved !== without.get(l.rawHref)) l.viaDeclaredBase = true;
+      }
+    }
   }
   // The written <base href> is read too: its resolved form has lost the backslash that marks the shape.
   markBaseMaskedLinks(ctx.blocks, [options.baseUrl, base, baseEl instanceof Element ? baseEl.attribs['href'] : null], options.baseMasked ?? false, { base: options.baseUrl, shown: options.shownBase });

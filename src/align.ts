@@ -159,7 +159,7 @@ export function checkAlignmentLimit(htmlBlocks: number, markdownBlocks: number, 
  * larger than the number of possible bonuses, so the length of the chain is decided first and the targets only break
  * ties. Without links on either side every bonus is equal and the chain is the one the plain table gave.
  */
-function lcs(keysA: string[], keysB: string[], sigA: string[], sigB: string[], maxPairs: number): Array<[number, number]> {
+function lcs(keysA: number[], keysB: number[], sigA: number[], sigB: number[], maxPairs: number): Array<[number, number]> {
   const n = keysA.length;
   const m = keysB.length;
   checkAlignmentLimit(n, m, maxPairs);
@@ -249,7 +249,15 @@ export function align(a: Block[], b: Block[], limits?: Partial<AlignmentLimits>)
   const keysA = a.map(strictKey);
   const keysB = b.map(strictKey);
 
-  for (const [i, j] of lcs(keysA, keysB, a.map(linkSignature), b.map(linkSignature), lim.maxAlignmentPairs)) {
+  // The table compares every key and signature of one side with every one of the other, so each distinct string becomes a
+  // number first (0.3.1): blocks that share one long link target compared its thousands of characters in every cell.
+  const ids = new Map<string, number>();
+  const idOf = (s: string): number => {
+    let id = ids.get(s);
+    if (id === undefined) ids.set(s, (id = ids.size));
+    return id;
+  };
+  for (const [i, j] of lcs(keysA.map(idOf), keysB.map(idOf), a.map((x) => idOf(linkSignature(x))), b.map((x) => idOf(linkSignature(x))), lim.maxAlignmentPairs)) {
     pairs.push({ a: i, b: j, kind: 'exact', similarity: 1 });
     usedA.add(i);
     usedB.add(j);

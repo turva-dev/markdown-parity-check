@@ -70,6 +70,9 @@ export function ipVersion(s: string): 0 | 4 | 6 {
 }
 
 export function isPublicIPv4(ip: string): boolean {
+  // Only a literal as ipVersion reads it can be public: the arithmetic below would read 0177.0.0.1 as 177.0.0.1,
+  // while other software reads it as 127.0.0.1.
+  if (!V4_RE.test(ip)) return false;
   const n = ipv4ToInt(ip);
   for (const [base, bits] of V4_BLOCKED) {
     const mask = bits === 0 ? 0 : (~0 << (32 - bits)) >>> 0;
@@ -102,6 +105,8 @@ export function expandIPv6(ip: string): number[] | null {
   let s = ip.toLowerCase();
   const zone = s.indexOf('%');
   if (zone >= 0) s = s.slice(0, zone);
+  // The same literals as ipVersion, so a tail such as 012.0.0.1 is not read as a decimal quad. The zone is cut first.
+  if (ipVersion(s) !== 6) return null;
   // Embedded IPv4 tail, for example ::ffff:127.0.0.1.
   const v4 = trailingDottedQuad(s);
   if (v4) {
@@ -140,7 +145,9 @@ export function isPublicIPv6(ip: string): boolean {
   if ((g0 & 0xffc0) === 0xfec0) return false; // fec0::/10 site local (deprecated)
   if ((g0 & 0xff00) === 0xff00) return false; // ff00::/8 multicast
   if (g0 === 0x2001 && g1 === 0x0db8) return false; // documentation
-  if (g0 === 0x2001 && g1 === 0) return isPublicIPv4(v4FromGroups(g6 ^ 0xffff, g7 ^ 0xffff)); // Teredo: check the embedded client address
+  // Teredo, 2001::/32, carries a server address and a client address and is a tunnel, not a place for a web server.
+  // The registry gives its global reachability as N/A, so the whole block is refused.
+  if (g0 === 0x2001 && g1 === 0) return false;
   if (g0 === 0x2001 && g1 < 0x0200) return ietfProtocolAssignmentIsPublic(g); // 2001::/23 IETF protocol assignments
   if (g0 === 0x3fff && (g1 & 0xf000) === 0) return false; // 3fff::/20 documentation
   if (g0 === 0x5f00) return false; // 5f00::/16 SRv6 SIDs
@@ -156,7 +163,7 @@ export function isPublicIPv6(ip: string): boolean {
 /**
  * 2001::/23 is not globally reachable except for the blocks the IANA IPv6 Special-Purpose Address Registry marks
  * Globally Reachable True (read 2026-09-27, registry updated 2025-10-09): 2001:1::1, 2001:1::2 and 2001:1::3,
- * 2001:3::/32, 2001:4:112::/48, 2001:20::/28 and 2001:30::/28. Teredo, 2001::/32, is checked before this. Up to
+ * 2001:3::/32, 2001:4:112::/48, 2001:20::/28 and 2001:30::/28. Teredo, 2001::/32, is refused before this. Up to
  * 0.2.11 the whole block passed, benchmarking 2001:2::/48 among it, and so did 3fff::/20, 5f00::/16 and
  * 100:0:0:1::/64 (found by an outside review 2026-09-26).
  */

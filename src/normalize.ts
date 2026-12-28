@@ -237,7 +237,7 @@ const PUNCTUATION_REFERENCES: Record<string, string> = {
 export function decodeBasicReferences(text: string): string {
   if (!text.includes('&')) return text;
   return text.replace(/&(?:#([0-9]{1,7})|#[xX]([0-9a-fA-F]{1,6})|([A-Za-z]{2,10}));/g, (whole, dec: string | undefined, hex: string | undefined, name: string | undefined) => {
-    if (name !== undefined) return PUNCTUATION_REFERENCES[name] ?? whole;
+    if (name !== undefined) return Object.hasOwn(PUNCTUATION_REFERENCES, name) ? PUNCTUATION_REFERENCES[name]! : whole;
     const code = dec !== undefined ? parseInt(dec, 10) : parseInt(hex!, 16);
     return code > 0 && code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff) ? String.fromCodePoint(code) : whole;
   });
@@ -382,6 +382,13 @@ function bareHostStart(t: string, s: number, e: number): number {
   const isLabelChar = (c: number) => isLetter(c) || isDigit(c) || c === 0x2d || c === 0x5f;
   let lastEquals = e - 1;
   while (lastEquals >= s && t.charCodeAt(lastEquals) !== 0x3d) lastEquals--;
+  // Whether a query of plain characters without a value stands at k in front of a fragment that holds one, as in
+  // example.com?flag#access_token=... (0.3.1). With any other character in it the query can hold an address of its own.
+  const valuedPastFlag = (k: number): boolean => {
+    let q = k + 1;
+    while (q < lastEquals && (isLabelChar(t.charCodeAt(q)) || t.charCodeAt(q) === 0x26 || t.charCodeAt(q) === 0x2e)) q++;
+    return q < lastEquals && t.charCodeAt(q) === 0x23;
+  };
   let i = s;
   while (i < e) {
     const before = i > 0 ? t.charCodeAt(i - 1) : -1;
@@ -439,7 +446,7 @@ function bareHostStart(t: string, s: number, e: number): number {
     }
     if (host && k < e) {
       const c = t.charCodeAt(k);
-      if (c === 0x2f || c === 0x5c || (c === 0x23 && lastEquals > k)) return i;
+      if (c === 0x2f || c === 0x5c || (c === 0x23 && lastEquals > k) || (c === 0x3f && valuedPastFlag(k))) return i;
     }
     i = j > i ? j : i + 1;
   }
@@ -526,6 +533,8 @@ function rewriteUrlRuns(text: string, rewrite: (url: string) => string): string 
   let done = 0;
   // The end of the token the loop is in: a token that holds many URLs is measured once, not once per URL.
   let tokenStop = -1;
+  // The last equals sign of that token.
+  let lastEquals = -1;
   // The run where the loop resumes after a split at "(" (F56 below). The token passes of redactText read only whole
   // white-space tokens, so they never saw the address that opens there, and a moved user information such as
   // x:https:\u:secret@host/?a=b kept its password (0.2.50, fuzz of 2026-12-06). That address is read for one first.
@@ -536,7 +545,11 @@ function rewriteUrlRuns(text: string, rewrite: (url: string) => string): string 
     const e = s + run[0].length;
     const p = urlStart(text, s, e);
     if (p < 0) continue;
-    if (s >= tokenStop) tokenStop = tokenEnd(text, e);
+    if (s >= tokenStop) {
+      tokenStop = tokenEnd(text, e);
+      lastEquals = tokenStop - 1;
+      while (lastEquals >= s && text.charCodeAt(lastEquals) !== 0x3d) lastEquals--;
+    }
     const t = tokenStop;
     // A URL whose first run holds no query and no fragment ends where the next URL of the token starts (0.2.50, F56 of the
     // outside review of 2026-12-05): "example.com/a(https://site.example/cb#secret)" was one URL that the rule for a bare host
@@ -545,12 +558,29 @@ function rewriteUrlRuns(text: string, rewrite: (url: string) => string): string 
     // token once, and the loop resumes at the run where it stopped, so the scan stays linear.
     let cut = t;
     let resumeAt = t;
-    if (!/[?#]/.test(text.slice(p, e))) {
+    const hasTail = /[?#]/.test(text.slice(p, e));
+    // A bare host shows its anchor and a query without a value, so the address that a quote or a parenthesis sets apart
+    // from it is an address of its own, wherever that stands: in ["example.com/a","https://site.example/cb#secret"] the
+    // fragment of the second one was shown (0.3.1). When the bare host has a query or an anchor and an equals sign stands
+    // anywhere behind it in the token, the second address may be a value of it. The token is then one address, as up to
+    // 0.3.0, and all of its query values and its fragment are hidden.
+    const bareHost = isBareHostMatch(text, s, e, p);
+    let second = false;
+    if (!hasTail || bareHost) {
       const look = new RegExp(RUN.source, RUN.flags);
       look.lastIndex = e;
       for (let r = look.exec(text); r !== null && r.index < t; r = look.exec(text)) {
-        // Only an address that opens right after a "(" counts: the rest of a token is otherwise part of the value in front of it.
-        const p2 = r.index > 0 && text.charCodeAt(r.index - 1) === 0x28 ? urlStart(text, r.index, r.index + r[0].length) : -1;
+        // Behind a URL with a scheme only an address that opens right after a "(" counts: the rest of a token is otherwise
+        // part of the value in front of it.
+        const opens = !hasTail && r.index > 0 && text.charCodeAt(r.index - 1) === 0x28;
+        if (!opens && (!bareHost || second)) continue;
+        const p2 = urlStart(text, r.index, r.index + r[0].length);
+        if (p2 >= 0 && !opens) {
+          const tailAt = text.slice(p, p2).search(/[?#]/);
+          second = tailAt >= 0 && lastEquals > p + tailAt;
+          if (second && hasTail) break;
+          if (second) continue;
+        }
         if (p2 >= 0) {
           cut = p2;
           resumeAt = r.index;
@@ -561,7 +591,8 @@ function rewriteUrlRuns(text: string, rewrite: (url: string) => string): string 
     const end = urlEnd(text, p, cut);
     const url = text.slice(p, end);
     const moved = s === splitAt ? movedUserinfoMask(url) : null;
-    let shown = moved ?? (isBareHostMatch(text, s, e, p) ? rewriteBareHost(url, rewrite) : rewrite(url));
+    let shown = moved ?? (bareHost && !second ? rewriteBareHost(url, rewrite) : rewrite(url));
+
     if (moved === null && s === splitAt) {
       // 0.2.49 read the address after the "(" as part of the path in front of it. The URL parser turns a backslash
       // there into a slash, so s:\\name@?a=b came out as s://name@?a=***, which the last pass of redactText masks.
@@ -1043,8 +1074,11 @@ function dropAuthorityControlsAs(text: string, fill: (removed: string) => string
   let out = '';
   let pos = 0;
   let from = 0;
+  // The next "://", searched again only when the text up to it is behind, as in findUserinfoSpans: a run of ";//" made
+  // each step search the rest of the text (0.3.1).
+  let colon = -2;
   for (;;) {
-    const colon = text.indexOf('://', from);
+    if (colon === -2 || (colon >= 0 && colon < from)) colon = text.indexOf('://', from);
     // A network-path reference, "//name:secret@host/p", is read too (0.2.43, QA-2 D5): the tab after its colon is part of
     // the user information, and the page text has turned it into a space by the time the masking reads it.
     const bare = indexOfBareSlashes(text, from, colon < 0 ? text.length : colon);
@@ -1569,14 +1603,16 @@ export class LinkTotalError extends Error {
 export function resolveHref(rawHref: string, base: string | null): string | null {
   if (rawHref.length > MAX_LINK_TARGET_CHARS) throw new LinkTargetError(rawHref.length);
   const href = trimHref(rawHref);
-  if (href === '') return null;
   if (base) {
     try {
+      // An empty target is the address of the base, as a browser follows it (0.3.1).
       return new URL(href, base).href;
     } catch {
       return null;
     }
   }
+  // "https:/x" and "https:x" are absolute only against a base of another scheme (0.3.1).
+  if (href === '' || schemeRelative(urlParserInput(href)) !== null) return null;
   try {
     return new URL(href).href; // absolute already
   } catch {
@@ -1966,7 +2002,8 @@ export function markBaseMaskedLinks(
 ): void {
   if (!baseMasked && !bases.some((b) => typeof b === 'string' && movedUserinfoMask(b) !== null)) return;
   const withoutFragment = (address: string): string => address.split('#', 1)[0]!;
-  const own = page?.base ? resolveHref(page.base, null) : null;
+  // The base is an address of its own, so it is parsed alone and not as a target.
+  const own = page?.base && URL.canParse(page.base) ? new URL(page.base).href : null;
   for (const block of blocks) {
     for (const link of block.links) {
       if (own !== null && link.resolved !== null && withoutFragment(link.resolved) === withoutFragment(own)) link.pageShown = page!.shown;
@@ -2111,12 +2148,21 @@ export function relativeHrefExcludes(rawHref: string, resolved: string, viaBase 
   // takes the http or https scheme of its base, so it can never equal it (0.2.65, M9).
   if (!viaBase && !webTarget && (x === '' || path.startsWith('//'))) return true;
   if (x === '') return false;
+  const sr = schemeRelative(x);
+  if (sr !== null) {
+    // Against a base of another scheme it is an address of its own, and against one of its own scheme it is the reference
+    // after the colon (0.3.1). The URL is ruled out when it is neither.
+    if (URL.canParse(x) && new URL(x).href === u.href) return false;
+    if (u.protocol !== `${sr.scheme}:`) return true;
+    return relativeHrefExcludes(/^[^\/\\?#]*:/.test(sr.rest) ? `./${sr.rest}` : sr.rest, resolved, viaBase);
+  }
   if (path.startsWith('//')) {
     if (viaBase || !webTarget) return false;
     // A network-path reference names its host, and its path, query and fragment, whatever the base is; only the scheme
     // comes from the base, so a different host or a different part is ruled out and an equal one is not.
     try {
-      const nu = new URL(x, 'https://h.invalid/');
+      // The base must have the scheme of the URL for the two to meet, so the reference is read against that scheme (0.3.1).
+      const nu = new URL(x, `${u.protocol}//h.invalid/`);
       // host includes a port that is not the default of the scheme, so another port is another origin.
       return nu.host !== u.host || nu.pathname !== u.pathname || nu.search !== u.search || nu.hash !== u.hash;
     } catch {
@@ -2140,6 +2186,43 @@ export function relativeHrefExcludes(rawHref: string, resolved: string, viaBase 
   if (path.startsWith('/')) return u.pathname !== n.pathname || u.search !== n.search || u.hash !== n.hash;
   if (path.split('/').some((s) => /^(?:\.|%2e){1,2}$/i.test(s))) return false;
   return !u.pathname.endsWith('/' + n.pathname.slice(1)) || u.search !== n.search || u.hash !== n.hash;
+}
+
+/** The parts of a reference such as "https:x" or "https:/x", which the URL parser reads as relative against a base of the
+ * same scheme and as an address of its own against any other, or null for every other reference. Only http and https
+ * count, because the address of a page has one of the two. The argument is what urlParserInput returns. */
+function schemeRelative(input: string): { scheme: string; rest: string } | null {
+  const m = /^(https?):(?![\/\\]{2})/i.exec(input);
+  return m === null ? null : { scheme: m[1]!.toLowerCase(), rest: input.slice(m[0].length) };
+}
+
+/**
+ * A target as a reference from the address of the page, when the page declares a relative <base href> and that address is
+ * not known (0.3.1): "login" through "/other/" is "/other/login", and "/login" through "//host.example/" is
+ * "//host.example/login". Null when it cannot be written so, because the target or the base reads differently against an
+ * http and an https page (schemeRelative).
+ */
+export function referenceThrough(base: string, target: string): string | null {
+  const l = urlParserInput(target);
+  // The parser drops white space at the end of a reference, so what stood in front of the "#" is written as it reads it there.
+  const b = urlParserInput(base).split('#', 1)[0]!.replace(/[\x00-\x20]+$/, encodeURIComponent);
+  if (schemeRelative(l) !== null || schemeRelative(b) !== null) return null;
+  // A target with another scheme that the parser refuses stays what it is.
+  if (/^[a-z][a-z0-9+.-]*:/i.test(l)) return l;
+  const pathOf = (x: string): string => x.split(/[?#]/, 1)[0]!.replace(/\\/g, '/');
+  const lp = pathOf(l);
+  if (lp.startsWith('//')) return l;
+  const tail = l.slice(lp.length);
+  const bp = pathOf(b).replace(/^\/{2,}/, '//');
+  const host = /^\/\/[^/]*/.exec(bp)?.[0] ?? '';
+  if (lp.startsWith('/')) return host + lp + tail;
+  let path = bp.slice(host.length);
+  if (host !== '' && path === '') path = '/';
+  // A last segment of dots is a directory to the parser.
+  if (/(?:^|\/)(?:\.|%2e){1,2}$/i.test(path)) path += '/';
+  if (lp !== '') return host + path.slice(0, path.lastIndexOf('/') + 1) + lp + tail;
+  if (tail.startsWith('?')) return host + path + tail;
+  return host + path + b.slice(pathOf(b).length) + tail;
 }
 
 /**
@@ -2170,8 +2253,9 @@ function urlParserInput(href: string): string {
  * ../d//.., reuses the base's own segment names: under one set it can equal a different reference
  * (found by an independent property test 2026-09-12 before 0.2.6 was released).
  * 'different': the difference cannot depend on the base, because both are network-path references,
- * both are absolute-path references, or both are relative-path references with a non-empty path and
- * no ".." segment. 'uncertain': anything else, because some base could make the two meet
+ * both are absolute-path references, both are relative-path references with a non-empty path and
+ * no ".." segment, both are a query alone, or both are a fragment alone (the last two since 0.3.1).
+ * 'uncertain': anything else, because some base could make the two meet
  * (../guide and guide are equal at the root, ?q and ./?q under a directory base).
  */
 export function relativeHrefRelation(a: string, b: string, forms: HrefForms = new HrefForms()): HrefRelation {
@@ -2184,7 +2268,110 @@ export function relativeHrefRelation(a: string, b: string, forms: HrefForms = ne
   const ry = forms.resolveAll(y, depth);
   if (rx === null || ry === null) return 'different';
   if (rx === ry) return 'same';
+  const sx = schemeRelative(x.input);
+  const sy = schemeRelative(y.input);
+  if (sx !== null || sy !== null) {
+    // Two of the shape "https:/x" differ for certain when both of their readings do (relativeHrefExcludes).
+    const alone = (input: string): string | null => (URL.canParse(input) ? new URL(input).href : null);
+    if (sx === null || sy === null) {
+      // One of them only: on a page of its scheme it is the reference after the colon, on any other an address of its own.
+      const [own, other] = sx !== null ? [x.input, y.input] : [y.input, x.input];
+      const rest = (sx ?? sy)!.rest;
+      const address = alone(own);
+      return referencesApart(/^[^\/\\?#]*:/.test(rest) ? `./${rest}` : rest, other) && (address === null || referenceApartFrom(other, address)) ? 'different' : 'uncertain';
+    }
+    if (sx.scheme !== sy.scheme) return 'different';
+    return alone(x.input) !== alone(y.input) && relativeHrefRelation(sx.rest, sy.rest, forms) === 'different' ? 'different' : 'uncertain';
+  }
   return x.kind !== 'base-dependent' && x.kind === y.kind ? 'different' : 'uncertain';
+}
+
+/** What a relative reference fixes of its address whatever the base is. A null part comes from the base. */
+interface FixedParts {
+  hash: string;
+  search: string | null;
+  /** The whole path, of a reference that starts with a slash. */
+  path: string | null;
+  /** The end of the path, after a slash, of a reference with a path of its own; of one with "..", what follows the last. */
+  end: string | null;
+  /** For a path that depends on the page: the directories it climbs, and the segments it then adds, the last one included. */
+  steps: { up: number; down: number } | null;
+}
+
+function fixedParts(href: string): FixedParts | null {
+  const input = urlParserInput(href);
+  if (schemeRelative(input) !== null || /^[a-z][a-z0-9+.-]*:/i.test(input)) return null;
+  const path = input.split(/[?#]/, 1)[0]!.replace(/\\/g, '/');
+  const tail = input.slice(path.length);
+  const segments = path.split('/');
+  let from = segments.length;
+  while (from > 0 && !/^(?:\.|%2e){2}$/i.test(segments[from - 1]!)) from--;
+  // "./" in front keeps a first segment with a colon from being read as a scheme.
+  const own = path.startsWith('/') ? path : `./${segments.slice(from).join('/')}`;
+  let u: URL;
+  try {
+    u = new URL(own + tail, 'https://h.invalid/');
+  } catch {
+    return null;
+  }
+  const steps = { up: 0, down: 0 };
+  // An empty path keeps the last segment of the page's own address.
+  segments.forEach((s, i) => {
+    const dots = /^(?:\.|%2e){1,2}$/i.test(s);
+    if (dots && s.replace(/%2e/gi, '.') === '..') {
+      if (steps.down > 0) steps.down--;
+      else steps.up++;
+    }
+    if (!dots || i === segments.length - 1) steps.down++;
+  });
+  return {
+    hash: u.hash,
+    search: path === '' && !tail.startsWith('?') ? null : u.search,
+    path: path.startsWith('/') ? u.pathname : null,
+    end: path === '' ? null : u.pathname,
+    steps: path.startsWith('/') ? null : steps,
+  };
+}
+
+/** Whether two paths that depend on the page have the same number of segments for some page, which two equal paths have.
+ * A page's own directory is d segments deep, and a path never climbs above the root. */
+function depthsMeet(a: { up: number; down: number }, b: { up: number; down: number }): boolean {
+  const depth = (s: { up: number; down: number }, d: number): number => Math.max(0, d - s.up) + s.down;
+  // Between the two climbs the difference moves by one for each directory, and outside them it stays.
+  const first = depth(a, 0) - depth(b, 0);
+  const deep = Math.max(a.up, b.up);
+  const last = depth(a, deep) - depth(b, deep);
+  return first === 0 || last === 0 || first < 0 !== last < 0;
+}
+
+/**
+ * Whether two references lead to two addresses from every page, although relativeHrefRelation leaves them uncertain
+ * because they are of two kinds: "/guide" and "other" never meet, and "/guide" and "guide" do at the root. Asked when a
+ * relative <base href> made one of them out of a target of the other's kind (0.3.1).
+ */
+export function referencesApart(a: string, b: string): boolean {
+  const x = fixedParts(a);
+  const y = fixedParts(b);
+  return x !== null && y !== null && partsApart(x, y);
+}
+
+/** The same for a reference and an address: whether no page can make the reference lead to the address (0.3.1). */
+export function referenceApartFrom(reference: string, address: string): boolean {
+  const x = fixedParts(reference);
+  if (x === null || !URL.canParse(address)) return false;
+  const u = new URL(address);
+  return partsApart(x, { hash: u.hash, search: u.search, path: u.pathname, end: u.pathname, steps: null });
+}
+
+function partsApart(x: FixedParts, y: FixedParts): boolean {
+  if (x.hash !== y.hash) return true;
+  if (x.search !== null && y.search !== null && x.search !== y.search) return true;
+  if (x.steps !== null && y.steps !== null && !depthsMeet(x.steps, y.steps)) return true;
+  if (x.end === null || y.end === null) return false;
+  if (x.path !== null && y.path !== null) return x.path !== y.path;
+  if (x.path !== null) return !x.path.endsWith(y.end);
+  if (y.path !== null) return !y.path.endsWith(x.end);
+  return !x.end.endsWith(y.end) && !y.end.endsWith(x.end);
 }
 
 interface HrefForm {
@@ -2192,7 +2379,7 @@ interface HrefForm {
   input: string;
   /** The number of ".." segments in its path. */
   dotDots: number;
-  kind: 'network' | 'absolute' | 'relative' | 'base-dependent';
+  kind: 'network' | 'absolute' | 'relative' | 'query' | 'fragment' | 'base-dependent';
   /** Its addresses under the synthetic bases of one depth, joined, or null when the parser refuses it. */
   resolved: Map<number, string | null>;
 }
@@ -2214,7 +2401,7 @@ export class HrefForms {
       const slashed = input.replace(/\\/g, '/');
       const path = slashed.split(/[?#]/, 1)[0] ?? '';
       const dotDots = path.split('/').filter((s) => /^(?:\.|%2e){2}$/i.test(s)).length;
-      const kind = slashed.startsWith('//') ? 'network' : slashed.startsWith('/') ? 'absolute' : path !== '' && dotDots === 0 ? 'relative' : 'base-dependent';
+      const kind = slashed.startsWith('//') ? 'network' : slashed.startsWith('/') ? 'absolute' : path !== '' ? (dotDots === 0 ? 'relative' : 'base-dependent') : input.startsWith('?') ? 'query' : input.startsWith('#') ? 'fragment' : 'base-dependent';
       form = { input, dotDots, kind, resolved: new Map() };
       this.keep(input.length);
       this.forms.set(href, form);
