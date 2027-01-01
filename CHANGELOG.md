@@ -2,6 +2,14 @@
 
 Each section is the change list of one release. The release workflow uses the section of the released version as the GitHub release notes and stops the release when that section is missing.
 
+## 0.3.2 (2027-01-01)
+
+The lockfile now has `micromark` 4.0.3 instead of 4.0.2, as Dependabot pull request 16 proposed. Version 4.0.3 adds the package `micromark-util-edit-map` 1.0.0. In the published code, only the version number changes.
+
+- The released package also depends on `micromark`, through `mdast-util-from-markdown`. The lockfile is not part of the package, so it has no effect on which micromark 4 release an install gets.
+- The README now names the `limits` option of `run`, spells "labeled" the US way and rewords two sentences about error and information findings.
+- The README example and the verify command name 0.3.2.
+
 ## 0.3.1 (2026-12-28)
 
 This version answers the rest of the outside security audit of December 2026. It reads links, character encodings and the `Content-Type` header closer to how a browser reads them, so some pairs that passed with 0.3.0 now give a finding. There are no new finding codes, and the command line options and the report format stay the same.
