@@ -334,7 +334,7 @@ describe('the command starts without its .js extension', () => {
 });
 
 describe('the README names what the comparison leaves out and the limits of a library call', () => {
-  const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');
+  const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8') + '\n' + fs.readFileSync(path.join(ROOT, 'docs/reference.md'), 'utf8');
   it('names aria-hidden, HTML comments and unused link reference definitions as left out', () => {
     assert.match(readme, /`aria-hidden="true"`/);
     assert.match(readme, /HTML comment/);

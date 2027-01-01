@@ -181,7 +181,7 @@ describe('MP-15: a moved block that was also edited in its words gets no order f
     assert.ok(found.includes('ORDER_CHANGED'), found.join());
   });
   it('MP-15 the README states the narrower rule', () => {
-    const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');
+    const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8') + '\n' + fs.readFileSync(path.join(ROOT, 'docs/reference.md'), 'utf8');
     assert.match(readme, /moved and also changed in its words or numbers[^.]*no order finding/);
   });
 });

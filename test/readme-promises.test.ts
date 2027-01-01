@@ -16,7 +16,8 @@ import { run, RunError, type SourceInput } from '../src/run.js';
 import { CLI, ROOT } from './helpers.js';
 import { MD_PAGE, startHarness, type Harness } from './harness.js';
 
-const README = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');
+// The README holds the short version and docs/reference.md the full text (2027-01-01), so the two are read together.
+const README = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8') + '\n' + fs.readFileSync(path.join(ROOT, 'docs/reference.md'), 'utf8');
 const SECURITY = fs.readFileSync(path.join(ROOT, 'SECURITY.md'), 'utf8');
 
 /** 15000 -> "15 000": the way the documents write a number with a thousands separator (a plain space). */

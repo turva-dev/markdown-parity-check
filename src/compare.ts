@@ -306,7 +306,7 @@ function compareLinks(out: Finding[], h: Block, m: Block, bothBases: boolean, ma
       // One side was resolved without a base the other has: through the page's own <base href>, or because it is an
       // absolute address, a mailto: or a tel: target. No base at all can make the other's relative form equal to it, so
       // the difference is certain and neither a declared base nor an absolute form may soften it (0.2.51, F16 of the
-      // outside review of 2026-12-05; 0.2.62, F-48e0b4b475 and X-09cebc5bd0 of the review of 2026-12-10; README, "A pair
+      // outside review of 2026-12-05; 0.2.62, F-48e0b4b475 and X-09cebc5bd0 of the review of 2026-12-10; docs/reference.md, "A pair
       // that differs under every base").
       const through = hl.viaDeclaredBase === true || ml.viaDeclaredBase === true ? 'one side is resolved through the <base href> the page declares' : 'one side is an absolute address';
       out.push({ code: 'LINK_TARGET_CHANGED', severity: 'error', direction: 'both', message: `Link "${text}" points to a different target: ${through}, and no base URL can make the other relative form equal to it.`, html: side(h), markdown: side(m), before: linkHref(hl, hl.resolved ?? hl.rawHref), after: linkHref(ml, ml.resolved ?? ml.rawHref) });

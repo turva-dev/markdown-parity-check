@@ -20,7 +20,7 @@ const FORMS: Array<{ name: string; pattern: RegExp }> = [
 describe('README versions', () => {
   it('every tag, commit and install version is the package.json version', () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')) as { version: string };
-    const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');
+    const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8') + '\n' + fs.readFileSync(path.join(ROOT, 'docs/reference.md'), 'utf8');
     for (const form of FORMS) {
       const found = [...readme.matchAll(form.pattern)].map((m) => m[1]);
       assert.ok(found.length > 0, `README names no version in the form ${form.name}`);

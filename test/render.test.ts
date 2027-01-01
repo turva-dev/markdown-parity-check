@@ -78,7 +78,7 @@ const FLOW: Array<(r: (n: number) => number, text: () => string, inner: () => st
 
 describe('the Markdown writer against the HTML compiler of micromark', () => {
   it('writes the documents of this repository the same', () => {
-    const files = ['README.md', 'SECURITY.md', 'CHANGELOG.md', 'docs/starlight.md', 'docs/masking.md', 'test/fixtures/same/page.md'];
+    const files = ['README.md', 'SECURITY.md', 'CHANGELOG.md', 'docs/reference.md', 'docs/starlight.md', 'docs/masking.md', 'test/fixtures/same/page.md'];
     for (const f of files) same(fs.readFileSync(path.join(ROOT, f), 'utf8').replace(/\r\n/g, '\n'));
   });
 

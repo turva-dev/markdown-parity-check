@@ -2122,7 +2122,7 @@ export type HrefRelation = 'same' | 'different' | 'uncertain';
  *   that is written absolute on its side is ruled out for every relative reference, because the base of a page is an
  *   http or https address and a relative reference keeps the scheme of its base (0.2.62, X-09cebc5bd0). A URL that the
  *   page's own <base href> gave another scheme (viaBase) is compared by its parts like an http one, so the same relative
- *   form written on both sides stays unproven, as the README says for a declared <base href>;
+ *   form written on both sides stays unproven, as docs/reference.md says for a declared <base href>;
  * - a root-relative reference (/p?q#f) fixes the path, query and fragment whatever the base is;
  * - a path-relative reference without "." or ".." segments (guide/a?q#f) fixes the end of the path, the query and the
  *   fragment, and the base supplies only the directory in front;

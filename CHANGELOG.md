@@ -2,6 +2,14 @@
 
 Each section is the change list of one release. The release workflow uses the section of the released version as the GitHub release notes and stops the release when that section is missing.
 
+## 0.3.3 (2027-01-01)
+
+Documentation release. The comparison and every finding are the same as in 0.3.2.
+
+- The README is much shorter. It covers running the tool, the exit codes and the main limits.
+- The full text moved to docs/reference.md in the repository. That covers every option, rule and limit, the report format and how to verify a release. The file is not part of the npm package, so the README links to it on GitHub.
+- Links that opened a section of the old README may now open the top of the page.
+
 ## 0.3.2 (2027-01-01)
 
 The lockfile now has `micromark` 4.0.3 instead of 4.0.2, as Dependabot pull request 16 proposed. Version 4.0.3 adds the package `micromark-util-edit-map` 1.0.0. In the published code, only the version number changes.

@@ -57,7 +57,7 @@ function withSourceAddressesMasked(report: Report): Report {
 }
 
 /** The findings with every string masked as the report masks it. run applies it to the findings of the object it
- * returns, which the README says are already masked (0.2.50, F4 and F59 of the outside review of 2026-12-05: a footnote
+ * returns, which docs/reference.md says are already masked (0.2.50, F4 and F59 of the outside review of 2026-12-05: a footnote
  * identifier and a Content-Type value stood there raw, control characters included). The rendered reports leave
  * them as they are, because masking them a second time changes some shapes: https://*** gains a slash. */
 export function redactFindings<T extends object>(findings: T): T {
