@@ -462,13 +462,29 @@ async function fetchInput(url: string, accept: string, args: CliArgs, fetchFn: F
   };
 }
 
+// CI runners read a command from their job log even when it starts in the middle of a line: Azure Pipelines acts on
+// "##vso[" and GitHub Actions on "##[". The output quotes text from the compared pages, their response headers and the
+// arguments, so the command line breaks the two sequences in everything it prints or writes from them (0.3.4). Text shows
+// a space between the two number signs. JSON writes the second one as the escape \u0023, so the parsed value is
+// unchanged. renderText and renderJson of the library are not touched.
+const RUNNER_COMMAND = /(?<=#)#(?=(?:vso)?\[)/g;
+
+function printable(text: string): string {
+  return text.replace(RUNNER_COMMAND, ' #');
+}
+
+/** The report as the command line prints it or writes it to the file of --output. */
+function reportOutput(report: Report, format: CliArgs['format']): string {
+  return format === 'json' ? renderJson(report).replace(RUNNER_COMMAND, '\\u0023') : printable(renderText(report));
+}
+
 export interface CliIo {
   stdout: (s: string) => void;
   stderr: (s: string) => void;
 }
 
 function emit(report: Report, args: CliArgs, io: CliIo): void {
-  const text = args.format === 'json' ? renderJson(report) : renderText(report);
+  const text = reportOutput(report, args.format);
   if (args.output === undefined) {
     io.stdout(text);
     return;
@@ -529,7 +545,7 @@ export async function main(argv: string[], io: CliIo = { stdout: (s) => process.
   // The names that a run echoes belong to that run: a name kept from an earlier call in the same process must not shield
   // a later line (independent check of the fix, F1).
   echoedPaths.clear();
-  io = { stdout: raw.stdout, stderr: (s) => raw.stderr(oneLineStderr(redactStderr(s))) };
+  io = { stdout: raw.stdout, stderr: (s) => raw.stderr(printable(oneLineStderr(redactStderr(s)))) };
   let args: CliArgs;
   try {
     args = parseCliArgs(argv);
@@ -543,7 +559,7 @@ export async function main(argv: string[], io: CliIo = { stdout: (s) => process.
     // The report records the mode and strictness the arguments asked for where they say so (rawInvocation).
     if (rawWantsJson(argv)) {
       const report = errorReport(rawInvocation(argv), null, null, message);
-      io.stdout(renderJson(report));
+      io.stdout(reportOutput(report, 'json'));
     }
     io.stderr(`Error: ${message}\n`);
     return 2;
@@ -597,7 +613,7 @@ export async function main(argv: string[], io: CliIo = { stdout: (s) => process.
       // this fell through to a plain stderr line only, even under --format json, unlike every other error
       // path in this function, which puts a JSON report on stdout too when JSON was asked for.
       const writeMessage = (e2 as Error).message;
-      if (args.format === 'json') io.stdout(renderJson(errorReport(options, html?.meta ?? null, markdown?.meta ?? null, writeMessage)));
+      if (args.format === 'json') io.stdout(reportOutput(errorReport(options, html?.meta ?? null, markdown?.meta ?? null, writeMessage), 'json'));
       io.stderr(`Error: ${writeMessage}\n`);
     }
     io.stderr(`Error: ${message}\n`);
@@ -609,7 +625,7 @@ export async function main(argv: string[], io: CliIo = { stdout: (s) => process.
     // Same P-N5 fallback as the error path above: a write failure got only a plain stderr line before,
     // even under --format json.
     const writeMessage = (err as Error).message;
-    if (args.format === 'json') io.stdout(renderJson(errorReport(options, html?.meta ?? null, markdown?.meta ?? null, writeMessage)));
+    if (args.format === 'json') io.stdout(reportOutput(errorReport(options, html?.meta ?? null, markdown?.meta ?? null, writeMessage), 'json'));
     io.stderr(`Error: ${writeMessage}\n`);
     return 2;
   }

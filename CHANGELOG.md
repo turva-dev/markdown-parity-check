@@ -2,6 +2,15 @@
 
 Each section is the change list of one release. The release workflow uses the section of the released version as the GitHub release notes and stops the release when that section is missing.
 
+## 0.3.4 (2027-01-02)
+
+Security release for the command line. Update if you run the tool in CI on pages that you do not control. The comparison, every finding and the exit codes are the same as in 0.3.3.
+
+- The command line breaks `##vso[` and `##[` in what it prints, because Azure Pipelines and GitHub Actions read them as commands, also in the middle of a line. Before, text from a compared page, a response header or an argument could put a command in the job log.
+- Text output shows `# #`. JSON output writes the second `#` as `\u0023`, so the parsed JSON values are the same as before.
+- This covers both report formats, the file that `--output` writes and the error messages.
+- The library functions `run`, `renderText` and `renderJson` work as before and keep the two sequences. If you print their output in CI, break the two sequences yourself.
+
 ## 0.3.3 (2027-01-01)
 
 Documentation release. The comparison and every finding are the same as in 0.3.2.

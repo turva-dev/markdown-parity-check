@@ -72,10 +72,10 @@ A value outside these ranges, or one that is not a plain run of digits, stops th
 
 ### Example output
 
-This is the text report for the matching fixture pair in this repository, run with version 0.3.3 on 2027-01-01 with the command in the Development section. The list of limitations at the end of the text report is omitted:
+This is the text report for the matching fixture pair in this repository, run with version 0.3.4 on 2027-01-02 with the command in the Development section. The list of limitations at the end of the text report is omitted:
 
 ```text
-markdown-parity-check 0.3.3 (offline mode)
+markdown-parity-check 0.3.4 (offline mode)
 Result: PASS (0 error(s), 0 warning(s), 1 info)
 
 HTML:     test/fixtures/same/page.html (file, 1,017 bytes, base https://example.com/page)
@@ -168,6 +168,8 @@ The masking is a display safeguard. Reports mask URL query values and fragments 
 
 In both formats the control characters other than tab, line feed and carriage return, the Unicode bidirectional controls, U+200E, U+200F, U+061C, U+2028, U+2029 and the tag characters are removed from report text. The text report shows a line feed or a carriage return inside a string from a page or an argument as `\n` or `\r`. In the JSON `summary.error`, a file name with a question mark, such as `miss?tok.html`, is shown in its masked query form, `miss?tok.html=***`, while stderr shows the name as written.
 
+The command line also breaks `##vso[` and `##[` in everything it prints from a page, a response or an argument, because CI runners read them as commands. It does the same in the file that `--output` writes. Text output shows a space between the two number signs. JSON output writes the second one as `\u0023`, so the parsed value is unchanged. The library does not do this: `run`, `renderText` and `renderJson` keep the two sequences as they are.
+
 A link target longer than 8192 UTF-16 code units stops the run with exit code 2 and an error that names the limit and does not repeat the target, because the comparison handles a target once for every link, block or reference that touches it, so the time grew with the length of the target times that count. The limit applies to the target as the page or the Markdown wrote it, before any resolution. The link targets and link texts of one document, every link counted, stop the run in the same way when together they pass 64 Mi characters, the constant `MAX_LINK_TARGET_TOTAL` in the source, because the comparison keeps the targets of each block together and a short Markdown can reference one long target thousands of times. A target counts there with the longer of its two forms, as it is written and as it is resolved against the base.
 
 ## Command line and hosted page
@@ -230,7 +232,7 @@ console.log(report.summary.result, report.summary.exitCode);
 console.log(renderJson(report));
 ```
 
-`run(html, markdown, options)` returns the `Report` object. `renderJson(report)` returns the string that `--format json` prints, with URL query values and fragments masked and credentials removed. In the object `run` returns, the findings are already masked, and the `sources` fields that the caller passed in are kept as given, so log the report through `renderJson`. Render the report object that `run` returned. The masking is tracked on the findings of that object, so a copy made with `structuredClone` or `postMessage` before it is rendered can be masked a second time, which in rare address shapes changes the displayed text. The result, the exit code and the finding codes stay the same, and nothing is unmasked. A completed run has the result `pass` with exit code 0 or `fail` with exit code 1. When the comparison cannot finish, for example because the content is empty or a limit is exceeded, `run` throws a `RunError`, and `errorReport` builds the error report the command prints in that case.
+`run(html, markdown, options)` returns the `Report` object. `renderJson(report)` returns the JSON that `--format json` prints, with URL query values and fragments masked and credentials removed, but without the escape for CI runners described above. In the object `run` returns, the findings are already masked, and the `sources` fields that the caller passed in are kept as given, so log the report through `renderJson`. Render the report object that `run` returned. The masking is tracked on the findings of that object, so a copy made with `structuredClone` or `postMessage` before it is rendered can be masked a second time, which in rare address shapes changes the displayed text. The result, the exit code and the finding codes stay the same, and nothing is unmasked. A completed run has the result `pass` with exit code 0 or `fail` with exit code 1. When the comparison cannot finish, for example because the content is empty or a limit is exceeded, `run` throws a `RunError`, and `errorReport` builds the error report the command prints in that case.
 
 The options type is `RunOptions`. It takes `selector`, `frontMatter`, `strict`, `mode`, `htmlProfile` and `limits`. `frontMatter` is `keep` or `strip`, and `run` throws a `RunError` for any other string. `htmlProfile` is `generic` or `starlight`, as [docs/starlight.md](https://github.com/turva-dev/markdown-parity-check/blob/main/docs/starlight.md) describes. The report records `mode` as `url` or `offline`, and it does not switch any check on or off. When the Markdown source has `kind: 'url'` in its `meta`, the delivery check runs first and reads the HTTP `status` and `contentType` from that `meta`. `run` does not read the HTTP status of the HTML source. The command checks the HTML request itself and ends with exit code 2 on an HTTP error.
 
@@ -287,9 +289,9 @@ After CI passes on the main branch, `.github/workflows/release.yml` packs the ta
 GitHub Actions publishes every version from 0.1.2 on with npm trusted publishing, and each one carries a provenance attestation. To check one, install it in an empty directory and ask npm to verify the signatures, with the version you want to check:
 
 ```sh
-mkdir verify-mpc && cd verify-mpc && npm init -y && npm install markdown-parity-check@0.3.3 --ignore-scripts && npm audit signatures
+mkdir verify-mpc && cd verify-mpc && npm init -y && npm install markdown-parity-check@0.3.4 --ignore-scripts && npm audit signatures
 ```
 
 `npm audit signatures` checks the registry signature and the provenance attestation of each installed package that has one. The attestation of this package names three things to compare with what you expect: the repository, the workflow file `.github/workflows/release.yml` and the commit that produced the tarball. The npm version page shows them under Provenance. GitHub Actions built versions up to and including 0.2.43 in `github.com/erekola/markdown-parity-check`, before the repository moved to the turva-dev organization on 2026-11-25, and every later release in `github.com/turva-dev/markdown-parity-check`.
 
-Tag `v0.3.3` must point at that same commit, and `gh api repos/turva-dev/markdown-parity-check/commits/v0.3.3 --jq .sha` prints it. A mismatch is a reason not to use that version. Provenance proves which workflow built a release and from which commit. It does not prove that the code is safe, so reading the source and the dependencies stays your job.
+Tag `v0.3.4` must point at that same commit, and `gh api repos/turva-dev/markdown-parity-check/commits/v0.3.4 --jq .sha` prints it. A mismatch is a reason not to use that version. Provenance proves which workflow built a release and from which commit. It does not prove that the code is safe, so reading the source and the dependencies stays your job.
